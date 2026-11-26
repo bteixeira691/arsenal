@@ -446,6 +446,10 @@ fn is_relevant_entry(entry: &DirEntry) -> bool {
     true
 }
 
+pub fn is_markdown_path(path: &Path) -> bool {
+    is_markdown(path)
+}
+
 fn is_markdown(path: &Path) -> bool {
     path.extension()
         .and_then(|ext| ext.to_str())

@@ -152,6 +152,10 @@ keys). Every binding is remappable.
 | `T` | Cycle theme |
 | `a` | Create an asset |
 | `i` | Install from git |
+| `L` | Lint the selected asset |
+| `H` | Snapshot history |
+| `x` | Export the selected asset as a zip |
+| `I` | Import from a directory or zip |
 | `A` | Add a source folder |
 | `enter` | Edit in the built-in editor |
 | `e` | Edit in `$EDITOR` |
@@ -259,6 +263,78 @@ assets are preserved.
 numbers. `ctrl-s` saves atomically; dirty buffers ask before discard. `ctrl-z` /
 `ctrl-r` undo and redo. `e` still opens the document in `$EDITOR`.
 
+## Validation
+
+`L` lints the selected asset; the preview shows a one-line summary and the
+modal lists each diagnostic. `arsenal lint` does the same from the shell and
+exits non-zero on errors (`--strict` also fails on warnings):
+
+```sh
+arsenal lint
+arsenal lint deploy --kind skill --json
+```
+
+Rules are per kind and configurable under `[lint]`: required `name`/
+`description`, length limits, kebab-case, XML angle brackets, reserved words,
+tags, body length, `model_pattern` regex, and rule `globs`/`alwaysApply`.
+
+## History
+
+Every Arsenal write snapshots the asset first in
+`~/.local/share/arsenal/history/` (content-addressed blobs plus a per-asset
+index). Skills are snapshotted as whole bundles, including scripts and
+reference files.
+
+```sh
+arsenal history deploy
+arsenal diff deploy --from 2
+arsenal restore deploy --version 2
+```
+
+`H` opens the same history in the TUI; `r` then `y` restores the selected
+version. The current state is snapshotted and moved to the trash before a
+restore. History is pruned by `[history].max_versions` and `max_age_days`.
+
+## Export and import
+
+`x` exports the selected asset to the current directory as a zip. The shell
+version supports zip or directory output:
+
+```sh
+arsenal export deploy --to ~/backups
+arsenal export deploy --to ~/backups --format dir --force
+```
+
+Import accepts a directory, a Markdown file, or a zip. Skills are validated
+first; `--allow-invalid` overrides lint errors, and conflicts default to skip:
+
+```sh
+arsenal import ~/backups/deploy.zip --dest ~/.claude/skills
+arsenal import ./skills --on-conflict rename --dry-run
+```
+
+Zip extraction rejects absolute paths, `..`, symbolic links, oversized files,
+and archives that expand beyond the configured limits.
+
+## Test telemetry
+
+`arsenal test` resolves `$ARGUMENTS`/`$VARIABLE` placeholders, appends bundled
+skill files with progressive disclosure, streams an OpenAI-compatible response,
+and records prompt/completion/total tokens, latency, and time to first token.
+Runs are stored as JSON under `~/.local/share/arsenal/runs/`.
+
+```sh
+export ARSENAL_AI_API_KEY=...
+arsenal test deploy --model anthropic/claude-sonnet-4 \
+  --message "review this diff" --arg DIFF=patch.txt
+arsenal runs deploy
+```
+
+The API key is read from `[ai].api_key_env` (default `ARSENAL_AI_API_KEY`),
+then `ARSENAL_AI_API_KEY`, `OPENROUTER_API_KEY`, or `OPENAI_API_KEY`. It is never
+written to configuration. Point `[ai].base_url` at any OpenAI-compatible
+endpoint; the default is OpenRouter.
+
 ## Sources
 
 Press `6` for the Sources tab. It shows every configured root with its
@@ -285,6 +361,17 @@ arsenal list [--json] [--kind KIND] [--sort MODE] [--content]
 arsenal install <URL|owner/repo> [--kind KIND] [--dest PATH] [--name NAME]
                 [--ref REF] [--subdir PATH] [--force]
 arsenal remove [NAME|PATH] [--kind KIND] [--purge]
+arsenal lint [QUERY] [--kind KIND] [--json] [--strict]
+arsenal history <ASSET> [--kind KIND] [--json]
+arsenal diff <ASSET> [--kind KIND] [--from N] [--to N]
+arsenal restore <ASSET> --version N [--kind KIND]
+arsenal export <ASSET> [--to PATH] [--format zip|dir] [--force]
+arsenal import <PATH> [--kind KIND] [--dest PATH]
+                [--on-conflict skip|overwrite|rename] [--dry-run]
+                [--allow-invalid] [--json]
+arsenal test <ASSET> --message TEXT [--model ID] [--arg KEY=VALUE]...
+                [--json] [--no-stream]
+arsenal runs <ASSET> [--kind KIND] [--json]
 arsenal mcp
 arsenal mcp health [--json]
 arsenal uninstall
@@ -349,6 +436,14 @@ Tools:
 | `write_asset` | Replace an existing asset's full Markdown document |
 | `delete_asset` | Move an asset to the trash, or `purge` it |
 | `install_asset` | Clone a GitHub/git asset into a configured root |
+| `lint_asset` | Validate an asset and return diagnostics |
+| `list_versions` | Snapshot history for an asset |
+| `diff_version` | Unified diff between snapshots or the working tree |
+| `restore_version` | Restore a snapshot (current state is trashed) |
+| `export_asset` | Export an asset as zip or directory |
+| `import_asset` | Import from a directory, Markdown file, or zip |
+| `test_asset` | Run a skill test and record metrics |
+| `list_test_runs` | Recorded test runs for an asset |
 | `list_sources` | Show configured roots, kinds, and existence |
 | `server_health` | Version, protocol, source status, asset counts, warnings |
 
@@ -393,6 +488,28 @@ content = false              # search bodies by default
 scan_depth = 4
 confirm_delete = true
 trash = true                 # move deletes to the trash directory
+
+[lint]
+max_name = 64
+max_description = 1024
+min_body = 40
+reserved = []                # words rejected in skill/agent/snippet names
+
+[history]
+enabled = true
+max_versions = 50
+max_age_days = 180
+max_file_bytes = 26214400
+
+[ai]
+base_url = "https://openrouter.ai/api/v1"
+model = "anthropic/claude-sonnet-4"
+api_key_env = "ARSENAL_AI_API_KEY"
+timeout_seconds = 120
+# max_tokens = 4096
+# temperature = 0.2
+resource_inline_threshold = 100
+preview_lines = 20
 
 [theme]
 preset = "dark"              # dark | light | mono

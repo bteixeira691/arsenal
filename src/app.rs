@@ -13,9 +13,12 @@ use ratatui_textarea::TextArea;
 
 use crate::asset::{self, Asset, CreateError, Kind};
 use crate::config::{self, Config, Level, Source};
+use crate::history;
 use crate::install;
 use crate::keys::{Action, Chord, Keymap, Resolution};
+use crate::lint;
 use crate::search::{self, SortMode};
+use crate::transfer;
 
 const STATUS_TTL: Duration = Duration::from_secs(8);
 
@@ -45,6 +48,9 @@ pub enum Mode {
     Keymap,
     Confirm,
     Help,
+    Lint,
+    History,
+    Import,
 }
 
 impl Mode {
@@ -61,6 +67,9 @@ impl Mode {
             Mode::Keymap => "KEYS",
             Mode::Confirm => "CONFIRM",
             Mode::Help => "HELP",
+            Mode::Lint => "LINT",
+            Mode::History => "HISTORY",
+            Mode::Import => "IMPORT",
         }
     }
 }
@@ -432,6 +441,105 @@ impl SourceForm {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ImportField {
+    Path,
+    Kind,
+    Source,
+    Conflict,
+    Submit,
+}
+
+impl ImportField {
+    fn next(self) -> Self {
+        match self {
+            ImportField::Path => ImportField::Kind,
+            ImportField::Kind => ImportField::Source,
+            ImportField::Source => ImportField::Conflict,
+            ImportField::Conflict => ImportField::Submit,
+            ImportField::Submit => ImportField::Path,
+        }
+    }
+
+    fn prev(self) -> Self {
+        match self {
+            ImportField::Path => ImportField::Submit,
+            ImportField::Kind => ImportField::Path,
+            ImportField::Source => ImportField::Kind,
+            ImportField::Conflict => ImportField::Source,
+            ImportField::Submit => ImportField::Conflict,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct ImportForm {
+    pub path: TextInput,
+    pub kind: Kind,
+    pub picker: SourcePicker,
+    pub conflict: transfer::Conflict,
+    pub focus: ImportField,
+    pub error: Option<String>,
+}
+
+impl ImportForm {
+    pub fn new(cfg: &Config, kind: Kind) -> Self {
+        let mut form = ImportForm {
+            path: TextInput::default(),
+            kind,
+            picker: SourcePicker::default(),
+            conflict: transfer::Conflict::Skip,
+            focus: ImportField::Path,
+            error: None,
+        };
+        form.picker.rebuild(cfg, kind, None);
+        form
+    }
+
+    pub fn source<'a>(&self, cfg: &'a Config) -> Option<&'a Source> {
+        self.picker.source(cfg)
+    }
+
+    fn cycle(&mut self, cfg: &Config, delta: i32) {
+        match self.focus {
+            ImportField::Kind => {
+                let preferred = self.source(cfg).map(|source| source.path.clone());
+                let next = (self.kind.index() as i32 + delta).rem_euclid(Kind::ALL.len() as i32);
+                self.kind = Kind::ALL[next as usize];
+                self.picker.rebuild(cfg, self.kind, preferred.as_deref());
+            }
+            ImportField::Source => self.picker.cycle(delta),
+            ImportField::Conflict => {
+                self.conflict = match (self.conflict, delta < 0) {
+                    (transfer::Conflict::Skip, true) => transfer::Conflict::Rename,
+                    (transfer::Conflict::Skip, false) => transfer::Conflict::Overwrite,
+                    (transfer::Conflict::Overwrite, true) => transfer::Conflict::Skip,
+                    (transfer::Conflict::Overwrite, false) => transfer::Conflict::Rename,
+                    (transfer::Conflict::Rename, true) => transfer::Conflict::Overwrite,
+                    (transfer::Conflict::Rename, false) => transfer::Conflict::Skip,
+                };
+            }
+            _ => {}
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct LintState {
+    pub label: String,
+    pub diagnostics: Vec<lint::Diagnostic>,
+    pub scroll: u16,
+}
+
+#[derive(Clone, Debug)]
+pub struct HistoryState {
+    pub label: String,
+    pub path: PathBuf,
+    pub entries: Vec<history::Snapshot>,
+    pub selected: usize,
+    pub confirm_restore: bool,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct KeymapEditor {
     pub selected: usize,
@@ -518,6 +626,10 @@ pub struct App {
     last_install: Option<InstallForm>,
     pub install_job: Option<InstallJob>,
     pub source_form: Option<SourceForm>,
+    pub import_form: Option<ImportForm>,
+    pub lint_view: Option<LintState>,
+    pub current_lint: Option<lint::Report>,
+    pub history_view: Option<HistoryState>,
     pub keymap_editor: Option<KeymapEditor>,
     pub editor: Option<DocumentEditor>,
     pub discard_prompt: bool,
@@ -580,6 +692,10 @@ impl App {
             last_install: None,
             install_job: None,
             source_form: None,
+            import_form: None,
+            lint_view: None,
+            current_lint: None,
+            history_view: None,
             keymap_editor: None,
             editor: None,
             discard_prompt: false,
@@ -720,6 +836,251 @@ impl App {
         }
         self.clamp_source_selection();
         self.ensure_visible();
+        self.refresh_lint();
+    }
+
+    fn refresh_lint(&mut self) {
+        let report = self
+            .current()
+            .map(|asset| lint::lint(asset, &self.cfg.lint));
+        self.current_lint = report;
+    }
+
+    fn open_lint(&mut self) {
+        let Some(asset) = self.current() else {
+            self.set_status("No asset selected", Level::Warning);
+            return;
+        };
+        let label = format!("{} {}", asset.kind.as_str(), asset.name);
+        let report = lint::lint(asset, &self.cfg.lint);
+        if report.diagnostics.is_empty() {
+            self.set_status(format!("No lint issues in {label}"), Level::Success);
+            return;
+        }
+        self.lint_view = Some(LintState {
+            label,
+            diagnostics: report.diagnostics,
+            scroll: 0,
+        });
+        self.mode = Mode::Lint;
+    }
+
+    fn open_history(&mut self) {
+        let Some(asset) = self.current() else {
+            self.set_status("No asset selected", Level::Warning);
+            return;
+        };
+        let path = asset.path.clone();
+        let label = format!("{} {}", asset.kind.as_str(), asset.name);
+        match history::list(&self.data_dir.join("history"), &path) {
+            Ok(entries) if entries.is_empty() => {
+                self.set_status(format!("No history for {label}"), Level::Warning);
+            }
+            Ok(entries) => {
+                self.history_view = Some(HistoryState {
+                    label,
+                    path,
+                    entries,
+                    selected: 0,
+                    confirm_restore: false,
+                });
+                self.mode = Mode::History;
+            }
+            Err(error) => self.set_status(format!("History failed: {error:#}"), Level::Error),
+        }
+    }
+
+    fn export_current(&mut self) {
+        let Some(asset) = self.current() else {
+            self.set_status("No asset selected", Level::Warning);
+            return;
+        };
+        let asset = asset.clone();
+        let destination = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        match transfer::export_asset(
+            &asset,
+            &destination,
+            transfer::Format::Zip,
+            false,
+            &self.data_dir,
+        ) {
+            Ok(path) => self.set_status(
+                format!("Exported {} -> {}", asset.name, path.display()),
+                Level::Success,
+            ),
+            Err(error) => self.set_status(format!("Export failed: {error:#}"), Level::Error),
+        }
+    }
+
+    fn on_lint(&mut self, key: KeyEvent) {
+        let Some(view) = self.lint_view.as_mut() else {
+            self.mode = Mode::Normal;
+            return;
+        };
+        match key.code {
+            KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q') => {
+                self.lint_view = None;
+                self.mode = Mode::Normal;
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                view.scroll = view.scroll.saturating_add(1);
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                view.scroll = view.scroll.saturating_sub(1);
+            }
+            KeyCode::Char('g') => view.scroll = 0,
+            KeyCode::Char('G') => view.scroll = u16::MAX,
+            _ => {}
+        }
+    }
+
+    fn on_history(&mut self, key: KeyEvent) {
+        let Some(view) = self.history_view.as_mut() else {
+            self.mode = Mode::Normal;
+            return;
+        };
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') => {
+                self.history_view = None;
+                self.mode = Mode::Normal;
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                view.selected = (view.selected + 1).min(view.entries.len().saturating_sub(1));
+                view.confirm_restore = false;
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                view.selected = view.selected.saturating_sub(1);
+                view.confirm_restore = false;
+            }
+            KeyCode::Char('r') => view.confirm_restore = true,
+            KeyCode::Char('n') => view.confirm_restore = false,
+            KeyCode::Char('y') => {
+                let Some(view) = self.history_view.take() else {
+                    return;
+                };
+                let Some(entry) = view.entries.get(view.selected) else {
+                    return;
+                };
+                let version = entry.version;
+                match history::restore(
+                    &self.data_dir.join("history"),
+                    &view.path,
+                    version,
+                    &self.cfg.history,
+                    &self.data_dir,
+                ) {
+                    Ok(snapshot) => {
+                        self.mode = Mode::Normal;
+                        self.reload(true);
+                        self.set_status(
+                            format!(
+                                "Restored {} to v{} ({} file(s))",
+                                view.label,
+                                snapshot.version,
+                                snapshot.files.len()
+                            ),
+                            Level::Success,
+                        );
+                    }
+                    Err(error) => {
+                        self.history_view = Some(view);
+                        self.set_status(format!("Restore failed: {error:#}"), Level::Error);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn on_import(&mut self, key: KeyEvent) {
+        let Some(mut form) = self.import_form.take() else {
+            self.mode = Mode::Normal;
+            return;
+        };
+        match key.code {
+            KeyCode::Esc => {
+                self.mode = Mode::Normal;
+                return;
+            }
+            KeyCode::Enter => {
+                self.import_form = Some(form);
+                self.submit_import();
+                return;
+            }
+            KeyCode::Tab => form.focus = form.focus.next(),
+            KeyCode::BackTab => form.focus = form.focus.prev(),
+            KeyCode::Left | KeyCode::Up if form.focus != ImportField::Path => {
+                form.cycle(&self.cfg, -1);
+            }
+            KeyCode::Right | KeyCode::Down if form.focus != ImportField::Path => {
+                form.cycle(&self.cfg, 1);
+            }
+            _ => {
+                if form.focus == ImportField::Path {
+                    edit_input(&mut form.path, &key);
+                }
+            }
+        }
+        self.import_form = Some(form);
+    }
+
+    fn submit_import(&mut self) {
+        let Some(mut form) = self.import_form.take() else {
+            self.mode = Mode::Normal;
+            return;
+        };
+        let input = form.path.value.trim().to_string();
+        if input.is_empty() {
+            form.error = Some("path is required".into());
+            self.import_form = Some(form);
+            return;
+        }
+        let Some(source) = form.source(&self.cfg).cloned() else {
+            form.error = Some("choose a destination".into());
+            self.import_form = Some(form);
+            return;
+        };
+        let result = transfer::import_path(
+            &config::expand_path(&input),
+            form.kind,
+            &source,
+            form.conflict,
+            false,
+            false,
+            &self.cfg.lint,
+            &self.cfg.history,
+            &self.data_dir.join("history"),
+            &self.data_dir,
+        );
+        match result {
+            Ok(report) => {
+                self.mode = Mode::Normal;
+                self.reload(false);
+                let imported = report
+                    .imported
+                    .iter()
+                    .filter(|item| item.action != "skipped" && item.action != "invalid")
+                    .count();
+                let level = if report.failed > 0 {
+                    Level::Error
+                } else if imported == 0 {
+                    Level::Warning
+                } else {
+                    Level::Success
+                };
+                self.set_status(
+                    format!(
+                        "Import: {imported} imported, {} skipped, {} failed",
+                        report.skipped, report.failed
+                    ),
+                    level,
+                );
+            }
+            Err(error) => {
+                form.error = Some(format!("{error:#}"));
+                self.import_form = Some(form);
+            }
+        }
     }
 
     pub fn source_rows(&self) -> Vec<SourceRow> {
@@ -821,6 +1182,7 @@ impl App {
             self.selected = position;
             self.preview_scroll = 0;
             self.ensure_visible();
+            self.refresh_lint();
         }
     }
 
@@ -861,6 +1223,7 @@ impl App {
             self.selected = next as usize;
             self.preview_scroll = 0;
             self.ensure_visible();
+            self.refresh_lint();
         }
     }
 
@@ -944,6 +1307,9 @@ impl App {
             Mode::Keymap => self.on_keymap(key),
             Mode::Confirm => self.on_confirm(key),
             Mode::Help => self.on_help(key),
+            Mode::Lint => self.on_lint(key),
+            Mode::History => self.on_history(key),
+            Mode::Import => self.on_import(key),
         }
     }
 
@@ -988,6 +1354,13 @@ impl App {
             Mode::Source => {
                 if let Some(form) = self.source_form.as_mut()
                     && form.focus == SourceField::Path
+                {
+                    form.path.insert_str(&clean);
+                }
+            }
+            Mode::Import => {
+                if let Some(form) = self.import_form.as_mut()
+                    && form.focus == ImportField::Path
                 {
                     form.path.insert_str(&clean);
                 }
@@ -1377,13 +1750,22 @@ impl App {
         };
         let path = editor.path.clone();
         let text = editor.textarea.lines().join("\n");
+        let history_note = history::snapshot_before_write(
+            &self.data_dir.join("history"),
+            &path,
+            "edit",
+            &self.cfg.history,
+        );
         match asset::write_atomic(&path, &text) {
             Ok(()) => {
                 if let Some(editor) = self.editor.as_mut() {
                     editor.dirty = false;
                 }
                 self.reload(true);
-                self.set_status(format!("Saved {}", path.display()), Level::Success);
+                let suffix = history_note
+                    .map(|note| format!(" ({note})"))
+                    .unwrap_or_default();
+                self.set_status(format!("Saved {}{suffix}", path.display()), Level::Success);
             }
             Err(error) => self.set_status(format!("Save failed: {error}"), Level::Error),
         }
@@ -1694,6 +2076,16 @@ impl App {
                 let kind = self.kind_filter.unwrap_or(Kind::Skill);
                 self.open_install_form(kind);
             }
+            Action::Lint => self.open_lint(),
+            Action::History => self.open_history(),
+            Action::Export => self.export_current(),
+            Action::Import => {
+                self.import_form = Some(ImportForm::new(
+                    &self.cfg,
+                    self.kind_filter.unwrap_or(Kind::Skill),
+                ));
+                self.mode = Mode::Import;
+            }
             Action::EditInline => {
                 if self.view == View::Assets {
                     self.open_editor();
@@ -1912,6 +2304,12 @@ impl App {
     }
 
     fn perform_delete(&mut self, path: &Path, label: &str) {
+        let _ = history::snapshot_before_write(
+            &self.data_dir.join("history"),
+            path,
+            "delete",
+            &self.cfg.history,
+        );
         let result = if self.cfg.behavior.trash {
             asset::trash_path(path, &self.data_dir).map(Some)
         } else {
@@ -1989,6 +2387,18 @@ impl App {
                 {
                     form.url.set(url);
                     form.focus = InstallField::Kind;
+                }
+            }
+            "lint" | "validate" => self.run_action(Action::Lint),
+            "history" | "versions" => self.run_action(Action::History),
+            "export" | "x" => self.run_action(Action::Export),
+            "import" => {
+                self.run_action(Action::Import);
+                if let Some(path) = argument
+                    && let Some(form) = self.import_form.as_mut()
+                {
+                    form.path.set(path);
+                    form.focus = ImportField::Kind;
                 }
             }
             "edit" | "e" => self.run_action(Action::Edit),

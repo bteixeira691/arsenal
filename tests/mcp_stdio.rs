@@ -105,7 +105,7 @@ fn mcp_stdio_round_trip() {
     assert_eq!(mcp.request(2, "ping", json!({}))["result"], json!({}));
 
     let tools = mcp.request(3, "tools/list", json!({}));
-    assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 8);
+    assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 16);
 
     let created = mcp.tool(
         4,
@@ -155,6 +155,42 @@ fn mcp_stdio_round_trip() {
             .unwrap()
             .contains("Updated")
     );
+
+    let lint = mcp.tool(15, "lint_asset", json!({ "path": path }));
+    assert_eq!(lint["valid"], json!(true));
+    assert!(lint["warnings"].as_u64().unwrap() >= 1);
+
+    let updated_again = "---\nname: deploy\ndescription: Updated again\n---\n\n# Updated\n\nThis body is long enough to avoid the short-body warning in the lint engine.\n";
+    mcp.tool(
+        16,
+        "write_asset",
+        json!({ "path": path, "content": updated_again }),
+    );
+    let versions = mcp.tool(17, "list_versions", json!({ "path": path }));
+    assert!(versions["versions"].as_array().unwrap().len() >= 2);
+    let diff = mcp.tool(18, "diff_version", json!({ "path": path, "from": 2 }));
+    assert!(diff["diff"].as_str().unwrap().contains("Updated again"));
+
+    let archive = directory.path().join("deploy.zip");
+    let exported = mcp.tool(19, "export_asset", json!({ "path": path, "dest": archive }));
+    assert!(Path::new(exported["path"].as_str().unwrap()).is_file());
+
+    let imported = mcp.tool(
+        20,
+        "import_asset",
+        json!({ "path": archive, "kind": "skill", "on_conflict": "rename" }),
+    );
+    assert_eq!(imported["failed"], json!(0));
+    assert!(
+        imported["imported"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["action"] == json!("renamed"))
+    );
+
+    let runs = mcp.tool(21, "list_test_runs", json!({ "path": path }));
+    assert_eq!(runs["runs"].as_array().unwrap().len(), 0);
 
     mcp.send_line("{not json");
     let parse_error = mcp.recv();

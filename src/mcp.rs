@@ -15,10 +15,15 @@ use fuzzy_matcher::skim::SkimMatcherV2;
 use serde_json::{Value, json};
 use walkdir::WalkDir;
 
+use crate::ai;
 use crate::asset::{self, Asset, Kind};
 use crate::config::{self, Config, Source};
+use crate::history;
 use crate::install;
+use crate::lint;
+use crate::runs;
 use crate::search::{self, SortMode};
+use crate::transfer;
 
 const LATEST_PROTOCOL: &str = "2025-11-25";
 const SUPPORTED_PROTOCOLS: [&str; 4] = ["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"];
@@ -116,7 +121,9 @@ impl Server {
             "instructions": format!(
                 "Arsenal manages Markdown skills, agents, commands, rules, and snippets in configured source roots. \
                  Use list_assets to discover assets and read_asset to inspect one. Use create_asset, write_asset, \
-                 install_asset, and delete_asset to change them. Writes are restricted to configured sources; \
+                 install_asset, and delete_asset to change them. lint_asset validates an asset; list_versions, \
+                 diff_version, and restore_version operate on snapshots; export_asset and import_asset move bundles; \
+                 test_asset and list_test_runs record model telemetry. Writes are restricted to configured sources; \
                  deletes move assets to the trash unless purge is true. Configuration: {}",
                 self.config_path.display()
             )
@@ -143,6 +150,14 @@ impl Server {
             "write_asset" => self.write_asset(&arguments),
             "delete_asset" => self.delete_asset(&arguments),
             "install_asset" => self.install_asset(&arguments),
+            "lint_asset" => self.lint_asset(&arguments),
+            "list_versions" => self.list_versions(&arguments),
+            "diff_version" => self.diff_version(&arguments),
+            "restore_version" => self.restore_version(&arguments),
+            "export_asset" => self.export_asset(&arguments),
+            "import_asset" => self.import_asset(&arguments),
+            "test_asset" => self.test_asset(&arguments),
+            "list_test_runs" => self.list_test_runs(&arguments),
             "list_sources" => self.list_sources(),
             "server_health" => Ok(health_value(&self.cfg, &self.config_path).0),
             _ => Err(format!("unknown tool `{name}`; call tools/list")),
@@ -247,6 +262,12 @@ impl Server {
         let content = required_text(args, "content")?;
         let assets = self.scan();
         let asset = resolve_asset(&assets, args)?;
+        let history_note = history::snapshot_before_write(
+            &data_root("history"),
+            &asset.path,
+            "mcp write",
+            &self.cfg.history,
+        );
         asset::write_atomic(&asset.path, &content)
             .map_err(|error| format!("writing {}: {error}", asset.path.display()))?;
         Ok(json!({
@@ -254,7 +275,8 @@ impl Server {
             "kind": asset.kind.as_str(),
             "name": asset.name,
             "path": asset.path.display().to_string(),
-            "bytes": content.len()
+            "bytes": content.len(),
+            "history": history_note
         }))
     }
 
@@ -263,6 +285,12 @@ impl Server {
         let asset = resolve_asset(&assets, args)?;
         let purge = optional_bool(args, "purge")?.unwrap_or(false);
         let target = removal_target(asset);
+        let history_note = history::snapshot_before_write(
+            &data_root("history"),
+            &asset.path,
+            "mcp delete",
+            &self.cfg.history,
+        );
         let trashed = if purge || !self.cfg.behavior.trash {
             if target.is_dir() {
                 fs::remove_dir_all(&target)
@@ -282,7 +310,8 @@ impl Server {
             "kind": asset.kind.as_str(),
             "name": asset.name,
             "path": target.display().to_string(),
-            "trash": trashed.map(|path| path.display().to_string())
+            "trash": trashed.map(|path| path.display().to_string()),
+            "history": history_note
         }))
     }
 
@@ -323,6 +352,203 @@ impl Server {
             "name": installed.name,
             "path": installed.path.display().to_string(),
             "files": installed.files
+        }))
+    }
+
+    fn lint_asset(&self, args: &Value) -> std::result::Result<Value, String> {
+        let assets = self.scan();
+        let asset = resolve_asset(&assets, args)?;
+        let report = lint::lint(asset, &self.cfg.lint);
+        Ok(json!({
+            "asset": asset_summary(asset),
+            "valid": report.valid(),
+            "errors": report.errors,
+            "warnings": report.warnings,
+            "diagnostics": report.diagnostics
+        }))
+    }
+
+    fn list_versions(&self, args: &Value) -> std::result::Result<Value, String> {
+        let assets = self.scan();
+        let asset = resolve_asset(&assets, args)?;
+        let versions = history::list(&data_root("history"), &asset.path)
+            .map_err(|error| format!("{error:#}"))?;
+        Ok(json!({
+            "asset": asset_summary(asset),
+            "versions": versions
+        }))
+    }
+
+    fn diff_version(&self, args: &Value) -> std::result::Result<Value, String> {
+        let assets = self.scan();
+        let asset = resolve_asset(&assets, args)?;
+        let from = optional_u32(args, "from")?;
+        let to = optional_u32(args, "to")?;
+        let diff = history::diff(&data_root("history"), &asset.path, from, to)
+            .map_err(|error| format!("{error:#}"))?;
+        Ok(json!({
+            "asset": asset_summary(asset),
+            "from": from,
+            "to": to,
+            "diff": diff
+        }))
+    }
+
+    fn restore_version(&self, args: &Value) -> std::result::Result<Value, String> {
+        let assets = self.scan();
+        let asset = resolve_asset(&assets, args)?;
+        let version = required_u32(args, "version")?;
+        let snapshot = history::restore(
+            &data_root("history"),
+            &asset.path,
+            version,
+            &self.cfg.history,
+            &data_root("trash"),
+        )
+        .map_err(|error| format!("{error:#}"))?;
+        Ok(json!({
+            "asset": asset_summary(asset),
+            "restored": snapshot.version,
+            "files": snapshot.files.len(),
+            "trash": data_root("trash").display().to_string()
+        }))
+    }
+
+    fn export_asset(&self, args: &Value) -> std::result::Result<Value, String> {
+        let assets = self.scan();
+        let asset = resolve_asset(&assets, args)?;
+        let dest = required_str(args, "dest")?;
+        let format = transfer::Format::parse(&optional_str(args, "format")?.unwrap_or_default())
+            .unwrap_or(transfer::Format::Zip);
+        let force = optional_bool(args, "force")?.unwrap_or(false);
+        let path = transfer::export_asset(
+            asset,
+            &config::expand_path(&dest),
+            format,
+            force,
+            &data_root("trash"),
+        )
+        .map_err(|error| format!("{error:#}"))?;
+        Ok(json!({
+            "exported": true,
+            "kind": asset.kind.as_str(),
+            "name": asset.name,
+            "path": path.display().to_string()
+        }))
+    }
+
+    fn import_asset(&self, args: &Value) -> std::result::Result<Value, String> {
+        let path = required_str(args, "path")?;
+        let kind = optional_kind(args)?.unwrap_or(Kind::Skill);
+        let source = self.choose_source(kind, optional_str(args, "dest")?)?;
+        let conflict = transfer::Conflict::parse(
+            &optional_str(args, "on_conflict")?.unwrap_or_else(|| "skip".into()),
+        )
+        .ok_or_else(|| "on_conflict must be skip, overwrite, or rename".to_string())?;
+        let dry_run = optional_bool(args, "dry_run")?.unwrap_or(false);
+        let allow_invalid = optional_bool(args, "allow_invalid")?.unwrap_or(false);
+        let report = transfer::import_path(
+            &config::expand_path(&path),
+            kind,
+            &source,
+            conflict,
+            dry_run,
+            allow_invalid,
+            &self.cfg.lint,
+            &self.cfg.history,
+            &data_root("history"),
+            &data_root("trash"),
+        )
+        .map_err(|error| format!("{error:#}"))?;
+        serde_json::to_value(report).map_err(|error| error.to_string())
+    }
+
+    fn test_asset(&self, args: &Value) -> std::result::Result<Value, String> {
+        let assets = self.scan();
+        let asset = resolve_asset(&assets, args)?;
+        let model = optional_str(args, "model")?
+            .filter(|model| !model.trim().is_empty())
+            .unwrap_or_else(|| self.cfg.ai.model.clone());
+        let message = required_text(args, "message")?;
+        let mut values = BTreeMap::new();
+        if let Some(Value::Object(map)) = args.get("arguments") {
+            for (key, value) in map {
+                if let Some(value) = value.as_str() {
+                    values.insert(
+                        key.trim_start_matches('$').to_ascii_uppercase(),
+                        value.to_string(),
+                    );
+                }
+            }
+        }
+        let prompt = crate::prompt::build(asset, &values, &self.cfg.ai)
+            .map_err(|error| format!("{error:#}"))?;
+        let prompt_hash = crate::prompt::prompt_hash(&prompt.system);
+        let started = std::time::Instant::now();
+        match ai::run(asset, &self.cfg.ai, &model, &values, &message, &mut |_| {}) {
+            Ok(outcome) => {
+                let record = runs::RunRecord {
+                    at: 0,
+                    kind: asset.kind,
+                    name: asset.name.clone(),
+                    asset_path: asset.path.display().to_string(),
+                    model: model.clone(),
+                    prompt_hash,
+                    prompt_bytes: outcome.prompt.len(),
+                    args: values,
+                    user_message: message.clone(),
+                    response: outcome.completion.text.clone(),
+                    prompt_tokens: outcome.completion.usage.prompt_tokens,
+                    completion_tokens: outcome.completion.usage.completion_tokens,
+                    total_tokens: outcome.completion.usage.total_tokens,
+                    latency_ms: outcome.completion.latency_ms,
+                    ttft_ms: outcome.completion.ttft_ms,
+                    status: "completed".into(),
+                    error: None,
+                };
+                let path = runs::record(&data_root("runs"), asset, record.clone())
+                    .map_err(|error| format!("{error:#}"))?;
+                Ok(json!({
+                    "run": record,
+                    "path": path.display().to_string(),
+                    "inlined_files": outcome.stats.inlined,
+                    "summarized_files": outcome.stats.summarized,
+                    "placeholders": outcome.stats.placeholders
+                }))
+            }
+            Err(error) => {
+                let record = runs::RunRecord {
+                    at: 0,
+                    kind: asset.kind,
+                    name: asset.name.clone(),
+                    asset_path: asset.path.display().to_string(),
+                    model,
+                    prompt_hash,
+                    prompt_bytes: prompt.system.len(),
+                    args: values,
+                    user_message: message,
+                    response: String::new(),
+                    prompt_tokens: None,
+                    completion_tokens: None,
+                    total_tokens: None,
+                    latency_ms: started.elapsed().as_millis() as u64,
+                    ttft_ms: None,
+                    status: "error".into(),
+                    error: Some(format!("{error:#}")),
+                };
+                let _ = runs::record(&data_root("runs"), asset, record);
+                Err(format!("{error:#}"))
+            }
+        }
+    }
+
+    fn list_test_runs(&self, args: &Value) -> std::result::Result<Value, String> {
+        let assets = self.scan();
+        let asset = resolve_asset(&assets, args)?;
+        let runs = runs::list(&data_root("runs"), asset).map_err(|error| format!("{error:#}"))?;
+        Ok(json!({
+            "asset": asset_summary(asset),
+            "runs": runs
         }))
     }
 
@@ -759,6 +985,134 @@ fn tools() -> Vec<Value> {
             "annotations": { "destructiveHint": true, "openWorldHint": true }
         }),
         json!({
+            "name": "lint_asset",
+            "title": "Lint asset",
+            "description": "Validate one asset's frontmatter and body against its kind's conventions and the [lint] limits.",
+            "inputSchema": {
+                "type": "object",
+                "properties": asset_ref,
+                "additionalProperties": false
+            },
+            "annotations": { "readOnlyHint": true }
+        }),
+        json!({
+            "name": "list_versions",
+            "title": "List versions",
+            "description": "List snapshot history for an asset, newest first.",
+            "inputSchema": {
+                "type": "object",
+                "properties": asset_ref,
+                "additionalProperties": false
+            },
+            "annotations": { "readOnlyHint": true }
+        }),
+        json!({
+            "name": "diff_version",
+            "title": "Diff version",
+            "description": "Show a unified diff between a snapshot and the working tree, or between two snapshots.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "kind": kind,
+                    "name": { "type": "string" },
+                    "from": { "type": "integer", "minimum": 1 },
+                    "to": { "type": "integer", "minimum": 1 }
+                },
+                "additionalProperties": false
+            },
+            "annotations": { "readOnlyHint": true }
+        }),
+        json!({
+            "name": "restore_version",
+            "title": "Restore version",
+            "description": "Restore an asset from a snapshot. The current state is snapshotted and moved to the trash first.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "kind": kind,
+                    "name": { "type": "string" },
+                    "version": { "type": "integer", "minimum": 1 }
+                },
+                "required": ["version"],
+                "additionalProperties": false
+            },
+            "annotations": { "destructiveHint": true, "idempotentHint": true }
+        }),
+        json!({
+            "name": "export_asset",
+            "title": "Export asset",
+            "description": "Export an asset as a zip archive or directory.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "kind": kind,
+                    "name": { "type": "string" },
+                    "dest": { "type": "string", "description": "Destination directory or file" },
+                    "format": { "type": "string", "enum": ["zip", "dir"], "default": "zip" },
+                    "force": { "type": "boolean", "default": false }
+                },
+                "required": ["dest"],
+                "additionalProperties": false
+            },
+            "annotations": { "destructiveHint": true, "idempotentHint": false }
+        }),
+        json!({
+            "name": "import_asset",
+            "title": "Import asset",
+            "description": "Import skills or flat assets from a directory, Markdown file, or zip into a configured source.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Source directory, Markdown file, or zip" },
+                    "kind": kind,
+                    "dest": { "type": "string", "description": "Configured source root; defaults to the first source for the kind" },
+                    "on_conflict": { "type": "string", "enum": ["skip", "overwrite", "rename"], "default": "skip" },
+                    "dry_run": { "type": "boolean", "default": false },
+                    "allow_invalid": { "type": "boolean", "default": false }
+                },
+                "required": ["path"],
+                "additionalProperties": false
+            },
+            "annotations": { "destructiveHint": true, "idempotentHint": false }
+        }),
+        json!({
+            "name": "test_asset",
+            "title": "Test asset",
+            "description": "Run an asset as a system prompt against an OpenAI-compatible model and record tokens, latency, and TTFT.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "kind": kind,
+                    "name": { "type": "string" },
+                    "model": { "type": "string", "description": "Defaults to [ai].model" },
+                    "message": { "type": "string" },
+                    "arguments": {
+                        "type": "object",
+                        "additionalProperties": { "type": "string" },
+                        "description": "Values for $PLACEHOLDER names"
+                    }
+                },
+                "required": ["message"],
+                "additionalProperties": false
+            },
+            "annotations": { "destructiveHint": false, "openWorldHint": true }
+        }),
+        json!({
+            "name": "list_test_runs",
+            "title": "List test runs",
+            "description": "List recorded test runs for an asset, newest first.",
+            "inputSchema": {
+                "type": "object",
+                "properties": asset_ref,
+                "additionalProperties": false
+            },
+            "annotations": { "readOnlyHint": true }
+        }),
+        json!({
             "name": "list_sources",
             "title": "List sources",
             "description": "List the configured source roots, their kinds, and whether they exist.",
@@ -831,6 +1185,25 @@ fn optional_usize(args: &Value, key: &str) -> std::result::Result<Option<usize>,
             .map(|value| Some(value as usize))
             .ok_or_else(|| format!("`{key}` must be a non-negative integer")),
     }
+}
+
+fn optional_u32(args: &Value, key: &str) -> std::result::Result<Option<u32>, String> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => value
+            .as_u64()
+            .and_then(|value| u32::try_from(value).ok())
+            .map(Some)
+            .ok_or_else(|| format!("`{key}` must be a positive integer")),
+    }
+}
+
+fn required_u32(args: &Value, key: &str) -> std::result::Result<u32, String> {
+    optional_u32(args, key)?.ok_or_else(|| format!("`{key}` is required"))
+}
+
+fn data_root(name: &str) -> PathBuf {
+    config::data_dir().join(name)
 }
 
 fn resolve_asset<'a>(assets: &'a [Asset], args: &Value) -> std::result::Result<&'a Asset, String> {
