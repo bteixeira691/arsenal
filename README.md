@@ -285,6 +285,26 @@ Every Arsenal write snapshots the asset first in
 index). Skills are snapshotted as whole bundles, including scripts and
 reference files.
 
+```mermaid
+flowchart TD
+    W["Write: editor · MCP · import · restore"] --> E{"history.enabled?"}
+    E -->|no| A["Atomic write"]
+    E -->|yes| R["Read current bundle"]
+    R --> H["SHA-256 each file and the bundle"]
+    H --> D{"Same as newest snapshot?"}
+    D -->|yes| A
+    D -->|no| B["Store missing blobs<br/>history/blobs/sha256"]
+    B --> I["Append version<br/>history/assets/key/index.jsonl"]
+    I --> P{"Exceeds max_versions<br/>or max_age_days?"}
+    P -->|no| A
+    P -->|yes| G["Rewrite index<br/>GC unreferenced blobs"]
+    G --> A
+```
+
+`key` is the SHA-256 of the canonical asset path; renaming or moving a skill
+starts a new history. Identical bundles are ignored, and version numbers only
+advance when the bundle changes.
+
 ```sh
 arsenal history deploy
 arsenal diff deploy --from 2
