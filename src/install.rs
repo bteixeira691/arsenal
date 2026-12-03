@@ -9,8 +9,12 @@ use std::fs;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::mpsc;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
+use wait_timeout::ChildExt;
 use walkdir::WalkDir;
 
 use crate::asset::{self, Kind};
@@ -70,6 +74,8 @@ pub struct ParsedUrl {
     pub reference: Option<String>,
     pub subdir: Option<String>,
 }
+
+const MAX_CLONE_BYTES: u64 = 512 * 1024 * 1024;
 
 /// Parse a GitHub repository, tree, or blob URL (or a generic git URL /
 /// `owner/repo` shorthand) into a clone URL plus optional ref and subdirectory.
@@ -205,6 +211,19 @@ pub fn install_with_progress(
         progress,
     )?;
     let repo_root = workspace.path();
+    let clone_bytes = WalkDir::new(repo_root)
+        .into_iter()
+        .filter_map(|entry| entry.ok())
+        .filter_map(|entry| entry.metadata().ok())
+        .map(|metadata| metadata.len())
+        .sum::<u64>();
+    if clone_bytes > MAX_CLONE_BYTES {
+        bail!(
+            "repository is {} bytes; the clone limit is {} bytes",
+            clone_bytes,
+            MAX_CLONE_BYTES
+        );
+    }
     progress(Progress {
         phase: Phase::Resolve,
         percent: None,
@@ -280,6 +299,9 @@ pub fn install_with_progress(
     let files = if is_skill {
         asset::copy_tree(&source, &destination).map_err(anyhow::Error::msg)?
     } else {
+        if fs::symlink_metadata(&source).is_ok_and(|metadata| metadata.file_type().is_symlink()) {
+            bail!("`{}` is a symbolic link", source.display());
+        }
         fs::copy(&source, &destination).with_context(|| format!("copying {}", source.display()))?;
         1
     };
@@ -356,7 +378,18 @@ fn join_subdir(root: &Path, subdir: &str) -> Result<PathBuf> {
             _ => bail!("invalid subdirectory `{subdir}`"),
         }
     }
-    Ok(root.join(relative))
+    let joined = root.join(relative);
+    if joined.exists() {
+        let canonical_root =
+            fs::canonicalize(root).with_context(|| format!("resolving {}", root.display()))?;
+        let canonical_joined =
+            fs::canonicalize(&joined).with_context(|| format!("resolving {}", joined.display()))?;
+        if !canonical_joined.starts_with(&canonical_root) {
+            bail!("subdirectory `{subdir}` resolves outside the repository");
+        }
+        return Ok(canonical_joined);
+    }
+    Ok(joined)
 }
 
 fn clone_repo(
@@ -380,13 +413,29 @@ fn clone_repo(
         });
         run_clone_command(url, None, None, destination, progress)?;
         let reference = reference.expect("checked above");
-        let status = Command::new("git")
+        let mut checkout = Command::new("git");
+        checkout
             .arg("-C")
             .arg(destination)
             .arg("checkout")
             .arg(reference)
-            .status()
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let mut child = checkout
+            .spawn()
             .with_context(|| format!("checking out `{reference}`"))?;
+        let status = match child
+            .wait_timeout(Duration::from_secs(60))
+            .context("waiting for `git checkout`")?
+        {
+            Some(status) => status,
+            None => {
+                let _ = child.kill();
+                let _ = child.wait();
+                bail!("git checkout timed out for `{url}`");
+            }
+        };
         if !status.success() {
             bail!("git checkout `{reference}` failed in `{url}`");
         }
@@ -410,8 +459,14 @@ fn run_clone_command(
     destination: &Path,
     progress: &mut dyn FnMut(Progress),
 ) -> Result<()> {
+    const CLONE_TIMEOUT: Duration = Duration::from_secs(300);
     let mut command = Command::new("git");
-    command.arg("clone").arg("--progress");
+    command
+        .arg("clone")
+        .arg("--progress")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_HTTP_LOW_SPEED_LIMIT", "1000")
+        .env("GIT_HTTP_LOW_SPEED_TIME", "30");
     if let Some(depth) = depth {
         command.arg("--depth").arg(depth).arg("--no-tags");
     }
@@ -421,20 +476,66 @@ fn run_clone_command(
     command
         .arg(url)
         .arg(destination)
+        .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
 
     let mut child = command
         .spawn()
         .with_context(|| "running `git clone` (is git installed?)")?;
-    if let Some(stderr) = child.stderr.take() {
-        stream_progress(stderr, progress);
-    }
-    let status = child.wait().context("waiting for `git clone`")?;
+    let (sender, receiver) = mpsc::channel();
+    let stderr = child.stderr.take();
+    let reader = thread::spawn(move || {
+        if let Some(stderr) = stderr {
+            stream_progress(stderr, &mut |progress| {
+                let _ = sender.send(progress);
+            });
+        }
+    });
+
+    let started = Instant::now();
+    let mut last_size_check = Instant::now();
+    let status = loop {
+        while let Ok(progress_event) = receiver.try_recv() {
+            progress(progress_event);
+        }
+        if last_size_check.elapsed() >= Duration::from_secs(1) {
+            last_size_check = Instant::now();
+            if clone_size(destination) > MAX_CLONE_BYTES {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = reader.join();
+                bail!("git clone exceeded the {MAX_CLONE_BYTES}-byte limit");
+            }
+        }
+        match child
+            .wait_timeout(Duration::from_millis(100))
+            .context("waiting for `git clone`")?
+        {
+            Some(status) => break status,
+            None if started.elapsed() > CLONE_TIMEOUT => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = reader.join();
+                bail!("git clone timed out for `{url}`");
+            }
+            None => {}
+        }
+    };
+    let _ = reader.join();
     if !status.success() {
         bail!("git clone failed for `{url}`");
     }
     Ok(())
+}
+
+fn clone_size(path: &Path) -> u64 {
+    WalkDir::new(path)
+        .into_iter()
+        .filter_map(|entry| entry.ok())
+        .filter_map(|entry| entry.metadata().ok())
+        .map(|metadata| metadata.len())
+        .sum()
 }
 
 fn stream_progress(mut reader: impl Read, progress: &mut dyn FnMut(Progress)) {
@@ -487,6 +588,9 @@ fn parse_percent(line: &str) -> Option<u8> {
 
 fn resolve_skill(base: &Path, requested_name: Option<&str>, repo_root: &Path) -> Result<PathBuf> {
     let base = if base.is_file() {
+        if fs::symlink_metadata(base).is_ok_and(|metadata| metadata.file_type().is_symlink()) {
+            bail!("`{}` is a symbolic link", display_relative(repo_root, base));
+        }
         if base.file_name().is_some_and(|name| name == "SKILL.md") {
             base.parent()
                 .context("SKILL.md has no parent directory")?
@@ -501,7 +605,12 @@ fn resolve_skill(base: &Path, requested_name: Option<&str>, repo_root: &Path) ->
         base.to_path_buf()
     };
 
-    if base.join("SKILL.md").is_file() {
+    let entrypoint = base.join("SKILL.md");
+    if entrypoint.is_file() {
+        if fs::symlink_metadata(&entrypoint).is_ok_and(|metadata| metadata.file_type().is_symlink())
+        {
+            bail!("`{}` is a symbolic link", entrypoint.display());
+        }
         return Ok(base);
     }
 
@@ -538,6 +647,9 @@ fn resolve_skill(base: &Path, requested_name: Option<&str>, repo_root: &Path) ->
 
 fn resolve_file(base: &Path, requested_name: Option<&str>, repo_name: &str) -> Result<PathBuf> {
     if base.is_file() {
+        if fs::symlink_metadata(base).is_ok_and(|metadata| metadata.file_type().is_symlink()) {
+            bail!("`{}` is a symbolic link", base.display());
+        }
         if is_markdown(base) {
             return Ok(base.to_path_buf());
         }
@@ -558,6 +670,10 @@ fn resolve_file(base: &Path, requested_name: Option<&str>, repo_name: &str) -> R
     }
     let repo_file = base.join(format!("{}.md", asset::slugify(repo_name)));
     if repo_file.is_file() {
+        if fs::symlink_metadata(&repo_file).is_ok_and(|metadata| metadata.file_type().is_symlink())
+        {
+            bail!("`{}` is a symbolic link", repo_file.display());
+        }
         return Ok(repo_file);
     }
     let prose: Vec<PathBuf> = candidates

@@ -805,7 +805,14 @@ fn diff_command(
     to: Option<u32>,
 ) -> Result<()> {
     let asset = resolve_asset(cfg, query, kind)?;
-    let diff = history::diff(&history_root(), &asset.path, asset.is_bundle(), from, to)?;
+    let diff = history::diff(
+        &history_root(),
+        &asset.path,
+        asset.is_bundle(),
+        from,
+        to,
+        false,
+    )?;
     print!("{diff}");
     if !diff.ends_with('\n') {
         println!();

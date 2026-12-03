@@ -12,6 +12,7 @@ use walkdir::{DirEntry, WalkDir};
 use crate::config::{Behavior, Source};
 
 pub const KIND_LETTERS: [char; 5] = ['S', 'A', 'C', 'R', 'P'];
+const MAX_ASSET_BYTES: u64 = 16 * 1024 * 1024;
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -232,6 +233,13 @@ pub struct Asset {
 
 impl Asset {
     pub fn load(path: &Path, kind: Kind, source: &str) -> Result<Asset, String> {
+        let metadata = fs::metadata(path).map_err(|e| e.to_string())?;
+        if metadata.len() > MAX_ASSET_BYTES {
+            return Err(format!(
+                "{} is larger than the {MAX_ASSET_BYTES}-byte asset limit",
+                path.display()
+            ));
+        }
         let bytes = fs::read(path).map_err(|e| e.to_string())?;
         let text = String::from_utf8_lossy(&bytes).into_owned();
         let frontmatter = split_frontmatter(&text);
@@ -260,9 +268,8 @@ impl Asset {
             .filter(|description| !description.is_empty())
             .unwrap_or_else(|| summarize_body(&frontmatter.body));
 
-        let metadata = fs::metadata(path).ok();
-        let modified = metadata.as_ref().and_then(|m| m.modified().ok());
-        let size = metadata.as_ref().map(|m| m.len());
+        let modified = metadata.modified().ok();
+        let size = Some(metadata.len());
         let tags = frontmatter.tags();
         let fingerprint = fingerprint_bytes(&bytes);
 
@@ -396,8 +403,16 @@ fn candidate_files(
     let mut files = Vec::new();
     if source.kind == Kind::Skill {
         let direct = base.join("SKILL.md");
-        if direct.is_file() {
+        if direct.is_file() && !is_symlink(&direct) {
             files.push(direct);
+        } else if is_symlink(&direct) {
+            warn(
+                warnings,
+                format!(
+                    "{}: symbolic-link skill entrypoint skipped",
+                    direct.display()
+                ),
+            );
         }
         match fs::read_dir(base) {
             Ok(entries) => {
@@ -407,12 +422,22 @@ fn candidate_files(
                     if hidden {
                         continue;
                     }
-                    if path.is_dir() {
+                    let Ok(metadata) = fs::symlink_metadata(&path) else {
+                        continue;
+                    };
+                    if metadata.file_type().is_symlink() {
+                        warn(
+                            warnings,
+                            format!("{}: symbolic link skipped", path.display()),
+                        );
+                        continue;
+                    }
+                    if metadata.is_dir() {
                         let skill = path.join("SKILL.md");
-                        if skill.is_file() {
+                        if skill.is_file() && !is_symlink(&skill) {
                             files.push(skill);
                         }
-                    } else if is_markdown(&path) {
+                    } else if metadata.is_file() && is_markdown(&path) {
                         files.push(path);
                     }
                 }
@@ -459,6 +484,10 @@ fn is_relevant_entry(entry: &DirEntry) -> bool {
 
 pub fn is_markdown_path(path: &Path) -> bool {
     is_markdown(path)
+}
+
+fn is_symlink(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_symlink())
 }
 
 fn is_markdown(path: &Path) -> bool {
@@ -653,12 +682,10 @@ pub fn copy_tree(src: &Path, dst: &Path) -> Result<usize, String> {
             fs::copy(entry.path(), &target).map_err(|e| format!("{}: {e}", target.display()))?;
             files += 1;
         } else if entry.file_type().is_symlink() {
-            let metadata = fs::metadata(entry.path()).map_err(|e| e.to_string())?;
-            if metadata.is_file() {
-                fs::copy(entry.path(), &target)
-                    .map_err(|e| format!("{}: {e}", target.display()))?;
-                files += 1;
-            }
+            return Err(format!(
+                "{} is a symbolic link; refusing to copy untrusted links",
+                entry.path().display()
+            ));
         }
     }
     Ok(files)
@@ -918,6 +945,18 @@ mod tests {
         assert!(target.join("SKILL.md").is_file());
         assert!(target.join("scripts/run.sh").is_file());
         assert!(!target.join(".git").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn copy_tree_rejects_symlinks() {
+        let source = tempfile::tempdir().unwrap();
+        fs::create_dir_all(source.path().join("scripts")).unwrap();
+        fs::write(source.path().join("SKILL.md"), "skill").unwrap();
+        std::os::unix::fs::symlink("/etc/hosts", source.path().join("scripts/leak")).unwrap();
+        let destination = tempfile::tempdir().unwrap();
+        let error = copy_tree(source.path(), &destination.path().join("copy")).unwrap_err();
+        assert!(error.contains("symbolic link"), "{error}");
     }
 
     #[test]

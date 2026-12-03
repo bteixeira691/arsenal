@@ -29,6 +29,7 @@ tempfile = "3.27.0"
 toml = "1.2.1"
 unicode-width = "0.2.3"
 ureq = { version = "2", features = ["json"] }
+wait-timeout = "0.2"
 walkdir = "2.5.0"
 zip = { version = "2", default-features = false, features = ["deflate"] }
 

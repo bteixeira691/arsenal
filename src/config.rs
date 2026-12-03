@@ -892,9 +892,34 @@ pub fn expand_path(input: &str) -> PathBuf {
     PathBuf::from(out)
 }
 
+/// Expand only a leading `~`; leave `$VAR` literal. MCP client paths use this
+/// so callers cannot expand server process secrets into errors or result paths.
+pub fn literal_path(input: &str) -> PathBuf {
+    let text = input.trim();
+    if text == "~" {
+        return home_dir();
+    }
+    if let Some(rest) = text.strip_prefix("~/") {
+        return home_dir().join(rest);
+    }
+    PathBuf::from(text)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn literal_paths_do_not_expand_environment_variables() {
+        assert_eq!(
+            literal_path("$ARSENAL_TEST_SECRET"),
+            std::path::PathBuf::from("$ARSENAL_TEST_SECRET")
+        );
+        assert_eq!(
+            literal_path("${ARSENAL_TEST_SECRET}/x"),
+            std::path::PathBuf::from("${ARSENAL_TEST_SECRET}/x")
+        );
+    }
 
     #[test]
     fn default_config_roundtrips_through_toml() {

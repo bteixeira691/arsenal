@@ -452,6 +452,9 @@ pub fn list(root: &Path, path: &Path, bundle: bool) -> Result<Vec<Snapshot>> {
 }
 
 fn read_blob(root: &Path, hash: &str) -> Result<Vec<u8>> {
+    if hash.len() != 64 || !hash.chars().all(|character| character.is_ascii_hexdigit()) {
+        bail!("snapshot contains an invalid blob hash");
+    }
     let path = blobs_dir(root).join(hash);
     fs::read(&path).with_context(|| format!("reading blob {}", path.display()))
 }
@@ -522,6 +525,7 @@ pub fn diff(
     bundle: bool,
     from: Option<u32>,
     to: Option<u32>,
+    redact_bundle: bool,
 ) -> Result<String> {
     let _lock = lock_history(root, true)?;
     let target = target(path, bundle)?;
@@ -584,6 +588,17 @@ pub fn diff(
         let old = left_map.get(&file).map(String::as_str).unwrap_or("");
         let new = right_map.get(&file).map(String::as_str).unwrap_or("");
         if old == new {
+            continue;
+        }
+        if redact_bundle && file != "SKILL.md" {
+            let right_label = match &to_snapshot {
+                Some(snapshot) => format!("v{}:{file}", snapshot.version),
+                None => format!("working:{file}"),
+            };
+            out.push_str(&format!(
+                "--- v{}:{file}\n+++ {right_label}\n@@ content redacted for MCP @@\n",
+                from_snapshot.version
+            ));
             continue;
         }
         let diff = TextDiff::from_lines(old, new);
@@ -812,7 +827,7 @@ mod tests {
         )
         .unwrap();
 
-        let diff = diff(root.path(), &path, true, None, None).unwrap();
+        let diff = diff(root.path(), &path, true, None, None, false).unwrap();
         assert!(diff.contains("-one"));
         assert!(diff.contains("+two"));
 
@@ -979,6 +994,23 @@ mod tests {
         assert_eq!(file_mode, 0o600);
         assert_eq!(dir_mode, 0o700);
         assert_eq!(scripts_mode, 0o750);
+    }
+
+    #[test]
+    fn mcp_diffs_redact_non_entrypoint_files() {
+        let (root, _work, path) = setup();
+        let cfg = HistoryCfg::default();
+        snapshot(root.path(), &path, true, "create", &cfg).unwrap();
+        fs::write(
+            path.parent().unwrap().join("scripts/run.sh"),
+            "echo SUPERSECRET\n",
+        )
+        .unwrap();
+        let full = diff(root.path(), &path, true, None, None, false).unwrap();
+        assert!(full.contains("SUPERSECRET"));
+        let redacted = diff(root.path(), &path, true, None, None, true).unwrap();
+        assert!(redacted.contains("content redacted"));
+        assert!(!redacted.contains("SUPERSECRET"));
     }
 
     #[test]

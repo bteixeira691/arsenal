@@ -501,6 +501,14 @@ pub fn import_path(
     if candidates.is_empty() {
         bail!("no {} assets found at {}", kind.as_str(), source.display());
     }
+    for candidate in &candidates {
+        if fs::symlink_metadata(candidate).is_ok_and(|metadata| metadata.file_type().is_symlink()) {
+            bail!(
+                "{} is a symbolic link; refusing to import it",
+                candidate.display()
+            );
+        }
+    }
 
     let dest_root = dest.resolved();
     let mut report = ImportReport {

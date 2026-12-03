@@ -8,6 +8,9 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
 use std::time::UNIX_EPOCH;
 
 use anyhow::{Context, Result};
@@ -29,6 +32,8 @@ const LATEST_PROTOCOL: &str = "2025-11-25";
 const SUPPORTED_PROTOCOLS: [&str; 4] = ["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"];
 const MAX_LIST: usize = 1000;
 const MAX_SKILL_FILES: usize = 200;
+const MAX_MESSAGE_BYTES: usize = 8 * 1024 * 1024;
+const MAX_READ_BYTES: u64 = 8 * 1024 * 1024;
 
 struct RpcError {
     code: i64,
@@ -90,23 +95,67 @@ type ToolResult = std::result::Result<Value, ToolError>;
 pub struct Server {
     cfg: Config,
     config_path: PathBuf,
+    protocol: String,
 }
 
 impl Server {
     pub fn new(cfg: Config, config_path: PathBuf) -> Self {
-        Server { cfg, config_path }
+        Server {
+            cfg,
+            config_path,
+            protocol: LATEST_PROTOCOL.to_string(),
+        }
+    }
+
+    fn supports_batches(&self) -> bool {
+        matches!(self.protocol.as_str(), "2024-11-05" | "2025-03-26")
     }
 
     /// Handle one JSON-RPC message. Notifications return `None`.
     pub fn handle(&mut self, request: &Value) -> Option<Value> {
-        if request.is_array() {
+        if let Some(requests) = request.as_array() {
+            if !self.supports_batches() {
+                return Some(rpc_error(
+                    Value::Null,
+                    -32600,
+                    "Invalid Request: batch requests are not supported".into(),
+                ));
+            }
+            if requests.is_empty() {
+                return Some(rpc_error(
+                    Value::Null,
+                    -32600,
+                    "Invalid Request: empty batch".into(),
+                ));
+            }
+            let responses: Vec<Value> = requests
+                .iter()
+                .filter_map(|request| self.handle(request))
+                .collect();
+            if responses.is_empty() {
+                return None;
+            }
+            return Some(Value::Array(responses));
+        }
+        if let Some(version) = request.get("jsonrpc")
+            && version.as_str() != Some("2.0")
+        {
             return Some(rpc_error(
-                Value::Null,
+                request.get("id").cloned().unwrap_or(Value::Null),
                 -32600,
-                "Invalid Request: batch requests are not supported".into(),
+                "Invalid Request: unsupported jsonrpc version".into(),
             ));
         }
         let id = request.get("id").cloned();
+        if let Some(id) = &id
+            && !matches!(id, Value::String(_) | Value::Number(_) | Value::Null)
+        {
+            return Some(rpc_error(
+                Value::Null,
+                -32600,
+                "Invalid Request: id must be a string, number, or null".into(),
+            ));
+        }
         let Some(method) = request.get("method").and_then(Value::as_str) else {
             return Some(rpc_error(
                 id.unwrap_or(Value::Null),
@@ -139,7 +188,7 @@ impl Server {
         })
     }
 
-    fn initialize(&self, params: &Value) -> Value {
+    fn initialize(&mut self, params: &Value) -> Value {
         let requested = params
             .get("protocolVersion")
             .and_then(Value::as_str)
@@ -149,6 +198,7 @@ impl Server {
         } else {
             LATEST_PROTOCOL
         };
+        self.protocol = protocol.to_string();
         json!({
             "protocolVersion": protocol,
             "capabilities": {
@@ -208,7 +258,11 @@ impl Server {
         Ok(match outcome {
             Ok(value) => tool_text(value, false),
             Err(ToolError::Invalid(message)) => {
-                return Err(RpcError::invalid_params(message));
+                if self.protocol == "2025-11-25" {
+                    tool_text(Value::String(message), true)
+                } else {
+                    return Err(RpcError::invalid_params(message));
+                }
             }
             Err(ToolError::Failed(message)) => tool_text(Value::String(message), true),
         })
@@ -250,13 +304,13 @@ impl Server {
     fn read_asset(&self, args: &Value) -> ToolResult {
         let assets = self.scan();
         let asset = resolve_asset(&assets, args)?;
-        let content = fs::read_to_string(&asset.path)
-            .map_err(|error| format!("reading {}: {error}", asset.path.display()))?;
+        let content = read_text_limited(&asset.path)?;
         let mut result = json!({
             "asset": asset_summary(asset),
             "content": content
         });
         if asset.kind == Kind::Skill
+            && asset.is_bundle()
             && let Some(directory) = asset.path.parent()
         {
             result["files"] = Value::Array(skill_files(directory));
@@ -271,6 +325,7 @@ impl Server {
         let description = optional_str(args, "description")?.unwrap_or_default();
         let source = self.choose_source(kind, optional_str(args, "dest")?)?;
         let path = asset::asset_path(&source, kind, &name);
+        let _lock = lock_asset(&path)?;
         let existed = path.exists();
         if existed && !optional_bool(args, "overwrite")?.unwrap_or(false) {
             return Err(ToolError::invalid(format!(
@@ -289,6 +344,9 @@ impl Server {
         }
         let document =
             content.unwrap_or_else(|| asset::template(kind, &asset::slugify(&name), &description));
+        if document.len() as u64 > MAX_READ_BYTES {
+            return Err(ToolError::invalid("content exceeds the maximum asset size"));
+        }
         let history_note = if existed {
             history::snapshot_before_write(
                 &data_root("history"),
@@ -317,6 +375,9 @@ impl Server {
 
     fn write_asset(&self, args: &Value) -> ToolResult {
         let content = required_text(args, "content")?;
+        if content.len() as u64 > MAX_READ_BYTES {
+            return Err(ToolError::invalid("content exceeds the maximum asset size"));
+        }
         let assets = self.scan();
         let asset = resolve_asset(&assets, args)?;
         let expected = asset.fingerprint;
@@ -352,6 +413,7 @@ impl Server {
         let assets = self.scan();
         let asset = resolve_asset(&assets, args)?;
         let purge = optional_bool(args, "purge")?.unwrap_or(false);
+        let _lock = lock_asset(&asset.path)?;
         let target = removal_target(asset);
         let history_note = history::snapshot_before_write(
             &data_root("history"),
@@ -385,7 +447,13 @@ impl Server {
     }
 
     fn install_asset(&self, args: &Value) -> ToolResult {
+        let _lock = lock_named("install")?;
         let url = required_str(args, "url")?;
+        if url.trim().to_ascii_lowercase().starts_with("file://") {
+            return Err(ToolError::invalid(
+                "MCP install does not accept file:// repositories; use the CLI",
+            ));
+        }
         let kind = optional_kind(args)?.unwrap_or(Kind::Skill);
         let source = match optional_str(args, "dest")? {
             Some(dest) => Some(self.choose_source(kind, Some(dest))?),
@@ -459,6 +527,7 @@ impl Server {
             asset.is_bundle(),
             from,
             to,
+            true,
         )
         .map_err(|error| format!("{error:#}"))?;
         Ok(json!({
@@ -473,6 +542,7 @@ impl Server {
         let assets = self.scan();
         let asset = resolve_asset(&assets, args)?;
         let version = required_u32(args, "version")?;
+        let _lock = lock_asset(&asset.path)?;
         let snapshot = history::restore(
             &data_root("history"),
             &asset.path,
@@ -501,14 +571,14 @@ impl Server {
             ToolError::invalid(format!("format must be zip or dir, got `{format_arg}`"))
         })?;
         let force = optional_bool(args, "force")?.unwrap_or(false);
-        let path = transfer::export_asset(
-            asset,
-            &config::expand_path(&dest),
-            format,
-            force,
-            &config::data_dir(),
-        )
-        .map_err(|error| format!("{error:#}"))?;
+        let destination = config::literal_path(&dest);
+        if !self.destination_allowed(&destination) {
+            return Err(ToolError::invalid(
+                "export destination must be inside a configured source or the Arsenal exports directory",
+            ));
+        }
+        let path = transfer::export_asset(asset, &destination, format, force, &config::data_dir())
+            .map_err(|error| format!("{error:#}"))?;
         Ok(json!({
             "exported": true,
             "kind": asset.kind.as_str(),
@@ -518,6 +588,7 @@ impl Server {
     }
 
     fn import_asset(&self, args: &Value) -> ToolResult {
+        let _lock = lock_named("import")?;
         let path = required_str(args, "path")?;
         let kind = optional_kind(args)?.unwrap_or(Kind::Skill);
         let source = self.choose_source(kind, optional_str(args, "dest")?)?;
@@ -527,8 +598,14 @@ impl Server {
         .ok_or_else(|| ToolError::invalid("on_conflict must be skip, overwrite, or rename"))?;
         let dry_run = optional_bool(args, "dry_run")?.unwrap_or(false);
         let allow_invalid = optional_bool(args, "allow_invalid")?.unwrap_or(false);
+        let source_path = config::literal_path(&path);
+        if !self.source_allowed(&source_path) {
+            return Err(ToolError::invalid(
+                "import source must be inside a configured source or the Arsenal exports directory",
+            ));
+        }
         let report = transfer::import_path(
-            &config::expand_path(&path),
+            &source_path,
             kind,
             &source,
             conflict,
@@ -555,6 +632,9 @@ impl Server {
             .filter(|model| !model.trim().is_empty())
             .unwrap_or_else(|| self.cfg.ai.model.clone());
         let message = required_text(args, "message")?;
+        if message.len() as u64 > MAX_READ_BYTES {
+            return Err(ToolError::invalid("message exceeds the maximum test size"));
+        }
         let mut values = BTreeMap::new();
         if let Some(Value::Object(map)) = args.get("arguments") {
             for (key, value) in map {
@@ -661,13 +741,14 @@ impl Server {
             .iter()
             .map(|asset| {
                 json!({
-                    "uri": file_uri(&asset.path),
+                    "uri": file_uri(&canonical(&asset.path)),
                     "name": format!("{}: {}", asset.kind.as_str(), asset.name),
                     "description": asset.description,
                     "mimeType": "text/markdown",
                     "size": asset.size
                 })
             })
+            .take(MAX_LIST)
             .collect();
         Ok(json!({ "resources": resources }))
     }
@@ -686,6 +767,16 @@ impl Server {
             .iter()
             .find(|asset| canonical(&asset.path) == target)
             .ok_or_else(|| RpcError::not_found(format!("unknown resource `{uri}`")))?;
+        let metadata = fs::metadata(&asset.path).map_err(|error| RpcError {
+            code: -32603,
+            message: format!("reading {}: {error}", asset.path.display()),
+        })?;
+        if metadata.len() > MAX_READ_BYTES {
+            return Err(RpcError {
+                code: -32603,
+                message: format!("asset is larger than {MAX_READ_BYTES} bytes"),
+            });
+        }
         let text = fs::read_to_string(&asset.path).map_err(|error| RpcError {
             code: -32603,
             message: format!("reading {}: {error}", asset.path.display()),
@@ -699,13 +790,36 @@ impl Server {
         }))
     }
 
+    fn destination_allowed(&self, path: &Path) -> bool {
+        let roots = self.allowed_roots();
+        let target = normalized_path(path);
+        roots.iter().any(|root| target.starts_with(root))
+    }
+
+    fn source_allowed(&self, path: &Path) -> bool {
+        self.destination_allowed(path)
+    }
+
+    fn allowed_roots(&self) -> Vec<PathBuf> {
+        let mut roots: Vec<PathBuf> = self
+            .cfg
+            .sources
+            .iter()
+            .map(|source| canonical(&source.resolved()))
+            .collect();
+        let exports = config::data_dir().join("exports");
+        let _ = fs::create_dir_all(&exports);
+        roots.push(canonical(&exports));
+        roots
+    }
+
     fn choose_source(
         &self,
         kind: Kind,
         dest: Option<String>,
     ) -> std::result::Result<Source, ToolError> {
         if let Some(dest) = dest {
-            let target = canonical(&config::expand_path(&dest));
+            let target = canonical(&config::literal_path(&dest));
             return self
                 .cfg
                 .sources
@@ -728,26 +842,156 @@ impl Server {
     }
 }
 
+enum InputLine {
+    Eof,
+    TooLarge,
+    Data(Vec<u8>),
+}
+
+fn read_line_limited<R: BufRead>(reader: &mut R, max: usize) -> io::Result<InputLine> {
+    let mut line = Vec::new();
+    let mut too_large = false;
+    let mut read_any = false;
+    loop {
+        let buf = reader.fill_buf()?;
+        if buf.is_empty() {
+            if !read_any {
+                return Ok(InputLine::Eof);
+            }
+            break;
+        }
+        let newline = buf.iter().position(|byte| *byte == b'\n');
+        let take = newline.unwrap_or(buf.len());
+        read_any = true;
+        if !too_large {
+            if line.len() + take > max {
+                too_large = true;
+            } else {
+                line.extend_from_slice(&buf[..take]);
+            }
+        }
+        reader.consume(take + usize::from(newline.is_some()));
+        if newline.is_some() {
+            break;
+        }
+    }
+    if too_large {
+        Ok(InputLine::TooLarge)
+    } else {
+        Ok(InputLine::Data(line))
+    }
+}
+
+fn is_long_call(request: &Value) -> bool {
+    request.get("method").and_then(Value::as_str) == Some("tools/call")
+        && request
+            .get("params")
+            .and_then(|params| params.get("name"))
+            .and_then(Value::as_str)
+            .is_some_and(|name| {
+                matches!(
+                    name,
+                    "test_asset"
+                        | "install_asset"
+                        | "import_asset"
+                        | "export_asset"
+                        | "restore_version"
+                )
+            })
+}
+
+fn write_shared(stdout: &Arc<Mutex<io::Stdout>>, message: &Value) -> Result<()> {
+    let mut out = stdout
+        .lock()
+        .map_err(|_| anyhow::anyhow!("stdout lock poisoned"))?;
+    write_message(&mut *out, message)
+}
+
 pub fn serve(cfg: Config, config_path: PathBuf) -> Result<()> {
     let stdin = io::stdin();
-    let mut stdout = io::stdout().lock();
+    let mut reader = stdin.lock();
+    let stdout = Arc::new(Mutex::new(io::stdout()));
+    let active = Arc::new(AtomicUsize::new(0));
+    let mut handles = Vec::new();
     let mut server = Server::new(cfg, config_path);
-    for line in stdin.lock().lines() {
-        let line = line.context("reading MCP request from stdin")?;
+    loop {
+        let line = match read_line_limited(&mut reader, MAX_MESSAGE_BYTES)? {
+            InputLine::Eof => break,
+            InputLine::TooLarge => {
+                write_shared(
+                    &stdout,
+                    &rpc_error(
+                        Value::Null,
+                        -32600,
+                        "Invalid Request: message too large".into(),
+                    ),
+                )?;
+                continue;
+            }
+            InputLine::Data(line) => line,
+        };
+        let line = match String::from_utf8(line) {
+            Ok(line) => line,
+            Err(_) => {
+                write_shared(
+                    &stdout,
+                    &rpc_error(Value::Null, -32700, "Parse error: invalid UTF-8".into()),
+                )?;
+                continue;
+            }
+        };
         if line.trim().is_empty() {
             continue;
         }
-        let response = match serde_json::from_str::<Value>(&line) {
-            Ok(request) => server.handle(&request),
-            Err(error) => Some(rpc_error(
-                Value::Null,
-                -32700,
-                format!("Parse error: {error}"),
-            )),
+        let request = match serde_json::from_str::<Value>(&line) {
+            Ok(request) => request,
+            Err(error) => {
+                write_shared(
+                    &stdout,
+                    &rpc_error(Value::Null, -32700, format!("Parse error: {error}")),
+                )?;
+                continue;
+            }
         };
-        if let Some(response) = response {
-            write_message(&mut stdout, &response)?;
+
+        if is_long_call(&request) && !request.is_array() {
+            if active.fetch_add(1, Ordering::SeqCst) >= 4 {
+                active.fetch_sub(1, Ordering::SeqCst);
+                write_shared(
+                    &stdout,
+                    &rpc_error(
+                        request.get("id").cloned().unwrap_or(Value::Null),
+                        -32600,
+                        "Invalid Request: too many concurrent long-running calls".into(),
+                    ),
+                )?;
+                continue;
+            }
+            let worker_cfg = server.cfg.clone();
+            let worker_path = server.config_path.clone();
+            let protocol = server.protocol.clone();
+            let worker_stdout = Arc::clone(&stdout);
+            let worker_active = Arc::clone(&active);
+            handles.push(thread::spawn(move || {
+                let mut worker = Server {
+                    cfg: worker_cfg,
+                    config_path: worker_path,
+                    protocol,
+                };
+                if let Some(response) = worker.handle(&request) {
+                    let _ = write_shared(&worker_stdout, &response);
+                }
+                worker_active.fetch_sub(1, Ordering::SeqCst);
+            }));
+            continue;
         }
+
+        if let Some(response) = server.handle(&request) {
+            write_shared(&stdout, &response)?;
+        }
+    }
+    for handle in handles {
+        let _ = handle.join();
     }
     Ok(())
 }
@@ -960,6 +1204,7 @@ fn tools() -> Vec<Value> {
             "inputSchema": {
                 "type": "object",
                 "properties": asset_ref,
+                "anyOf": [{ "required": ["path"] }, { "required": ["name"] }],
                 "additionalProperties": false
             },
             "annotations": { "readOnlyHint": true }
@@ -990,7 +1235,7 @@ fn tools() -> Vec<Value> {
                 "required": ["kind", "name"],
                 "additionalProperties": false
             },
-            "annotations": { "destructiveHint": false, "idempotentHint": false }
+            "annotations": { "destructiveHint": true, "idempotentHint": false }
         }),
         json!({
             "name": "write_asset",
@@ -1010,6 +1255,7 @@ fn tools() -> Vec<Value> {
                         "description": "Complete Markdown document including frontmatter"
                     }
                 },
+                "anyOf": [{ "required": ["path"] }, { "required": ["name"] }],
                 "required": ["content"],
                 "additionalProperties": false
             },
@@ -1033,6 +1279,7 @@ fn tools() -> Vec<Value> {
                         "default": false
                     }
                 },
+                "anyOf": [{ "required": ["path"] }, { "required": ["name"] }],
                 "additionalProperties": false
             },
             "annotations": { "destructiveHint": true, "idempotentHint": false }
@@ -1040,7 +1287,7 @@ fn tools() -> Vec<Value> {
         json!({
             "name": "install_asset",
             "title": "Install asset",
-            "description": "Clone a GitHub/git asset into a configured source root, matching `arsenal install`.",
+            "description": "Clone an HTTP(S)/SSH/git asset into a configured source root. MCP rejects file:// repositories.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1076,6 +1323,7 @@ fn tools() -> Vec<Value> {
             "inputSchema": {
                 "type": "object",
                 "properties": asset_ref,
+                "anyOf": [{ "required": ["path"] }, { "required": ["name"] }],
                 "additionalProperties": false
             },
             "annotations": { "readOnlyHint": true }
@@ -1087,6 +1335,7 @@ fn tools() -> Vec<Value> {
             "inputSchema": {
                 "type": "object",
                 "properties": asset_ref,
+                "anyOf": [{ "required": ["path"] }, { "required": ["name"] }],
                 "additionalProperties": false
             },
             "annotations": { "readOnlyHint": true }
@@ -1104,6 +1353,7 @@ fn tools() -> Vec<Value> {
                     "from": { "type": "integer", "minimum": 1 },
                     "to": { "type": "integer", "minimum": 1 }
                 },
+                "anyOf": [{ "required": ["path"] }, { "required": ["name"] }],
                 "additionalProperties": false
             },
             "annotations": { "readOnlyHint": true }
@@ -1120,6 +1370,7 @@ fn tools() -> Vec<Value> {
                     "name": { "type": "string" },
                     "version": { "type": "integer", "minimum": 1 }
                 },
+                "anyOf": [{ "required": ["path"] }, { "required": ["name"] }],
                 "required": ["version"],
                 "additionalProperties": false
             },
@@ -1128,7 +1379,7 @@ fn tools() -> Vec<Value> {
         json!({
             "name": "export_asset",
             "title": "Export asset",
-            "description": "Export an asset as a zip archive or directory.",
+            "description": "Export an asset as a zip archive or directory inside a configured source or the Arsenal exports directory.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1139,6 +1390,7 @@ fn tools() -> Vec<Value> {
                     "format": { "type": "string", "enum": ["zip", "dir"], "default": "zip" },
                     "force": { "type": "boolean", "default": false }
                 },
+                "anyOf": [{ "required": ["path"] }, { "required": ["name"] }],
                 "required": ["dest"],
                 "additionalProperties": false
             },
@@ -1147,7 +1399,7 @@ fn tools() -> Vec<Value> {
         json!({
             "name": "import_asset",
             "title": "Import asset",
-            "description": "Import skills or flat assets from a directory, Markdown file, or zip into a configured source.",
+            "description": "Import skills or flat assets from a directory, Markdown file, or zip in a configured source or the Arsenal exports directory.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1181,6 +1433,7 @@ fn tools() -> Vec<Value> {
                         "description": "Values for $PLACEHOLDER names"
                     }
                 },
+                "anyOf": [{ "required": ["path"] }, { "required": ["name"] }],
                 "required": ["message"],
                 "additionalProperties": false
             },
@@ -1193,6 +1446,7 @@ fn tools() -> Vec<Value> {
             "inputSchema": {
                 "type": "object",
                 "properties": asset_ref,
+                "anyOf": [{ "required": ["path"] }, { "required": ["name"] }],
                 "additionalProperties": false
             },
             "annotations": { "readOnlyHint": true }
@@ -1293,14 +1547,22 @@ fn data_root(name: &str) -> PathBuf {
     config::data_dir().join(name)
 }
 
-fn lock_asset(path: &Path) -> std::result::Result<std::fs::File, String> {
+fn read_text_limited(path: &Path) -> std::result::Result<String, ToolError> {
+    let metadata =
+        fs::metadata(path).map_err(|error| format!("reading {}: {error}", path.display()))?;
+    if metadata.len() > MAX_READ_BYTES {
+        return Err(ToolError::Failed(format!(
+            "asset is larger than {MAX_READ_BYTES} bytes"
+        )));
+    }
+    fs::read_to_string(path)
+        .map_err(|error| ToolError::Failed(format!("reading {}: {error}", path.display())))
+}
+
+fn lock_named(name: &str) -> std::result::Result<std::fs::File, String> {
     let directory = data_root("locks");
     fs::create_dir_all(&directory)
         .map_err(|error| format!("creating {}: {error}", directory.display()))?;
-    let name = format!(
-        "{:016x}",
-        asset::fingerprint_bytes(path.to_string_lossy().as_bytes())
-    );
     let lock_path = directory.join(format!("{name}.lock"));
     let file = fs::OpenOptions::new()
         .create(true)
@@ -1312,6 +1574,14 @@ fn lock_asset(path: &Path) -> std::result::Result<std::fs::File, String> {
     fs2::FileExt::lock_exclusive(&file)
         .map_err(|error| format!("locking {}: {error}", lock_path.display()))?;
     Ok(file)
+}
+
+fn lock_asset(path: &Path) -> std::result::Result<std::fs::File, String> {
+    let name = format!(
+        "{:016x}",
+        asset::fingerprint_bytes(path.to_string_lossy().as_bytes())
+    );
+    lock_named(&name)
 }
 
 fn resolve_asset<'a>(
@@ -1326,7 +1596,7 @@ fn resolve_asset<'a>(
     }
     let target = path
         .as_deref()
-        .map(|path| canonical(&config::expand_path(path)));
+        .map(|path| canonical(&config::literal_path(path)));
 
     let matches: Vec<&Asset> = assets
         .iter()
@@ -1417,6 +1687,22 @@ fn skill_files(directory: &Path) -> Vec<Value> {
 
 fn canonical(path: &Path) -> PathBuf {
     fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+fn normalized_path(path: &Path) -> PathBuf {
+    let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    if absolute.exists() {
+        return canonical(&absolute);
+    }
+    let parent = absolute
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    canonical(parent).join(
+        absolute
+            .file_name()
+            .unwrap_or_else(|| std::ffi::OsStr::new("")),
+    )
 }
 
 fn file_uri(path: &Path) -> String {
@@ -1572,8 +1858,49 @@ mod tests {
                 }
             }))
             .unwrap();
-        assert_eq!(invalid["error"]["code"], -32602);
+        assert_eq!(invalid["result"]["isError"], true);
+        assert!(
+            invalid["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("limit")
+        );
 
+        let old = server
+            .handle(&json!({
+                "jsonrpc": "2.0",
+                "id": 22,
+                "method": "initialize",
+                "params": { "protocolVersion": "2025-03-26" }
+            }))
+            .unwrap();
+        assert_eq!(old["result"]["protocolVersion"], "2025-03-26");
+        let old_invalid = server
+            .handle(&json!({
+                "jsonrpc": "2.0",
+                "id": 23,
+                "method": "tools/call",
+                "params": {
+                    "name": "list_assets",
+                    "arguments": { "limit": "many" }
+                }
+            }))
+            .unwrap();
+        assert_eq!(old_invalid["error"]["code"], -32602);
+        let old_batch = server
+            .handle(&json!([{"jsonrpc":"2.0","id":24,"method":"ping"}]))
+            .unwrap();
+        assert!(old_batch.is_array());
+
+        let batch = server
+            .handle(&json!({
+                "jsonrpc": "2.0",
+                "id": 25,
+                "method": "initialize",
+                "params": { "protocolVersion": "2025-11-25" }
+            }))
+            .unwrap();
+        assert_eq!(batch["result"]["protocolVersion"], "2025-11-25");
         let batch = server.handle(&json!([])).unwrap();
         assert_eq!(batch["error"]["code"], -32600);
 
@@ -1600,9 +1927,9 @@ mod tests {
                 }
             }))
             .unwrap();
-        assert_eq!(response["error"]["code"], -32602);
+        assert_eq!(response["result"]["isError"], true);
         assert!(
-            response["error"]["message"]
+            response["result"]["content"][0]["text"]
                 .as_str()
                 .unwrap()
                 .contains("no asset matches")

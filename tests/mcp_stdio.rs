@@ -171,7 +171,7 @@ fn mcp_stdio_round_trip() {
     let diff = mcp.tool(18, "diff_version", json!({ "path": path, "from": 2 }));
     assert!(diff["diff"].as_str().unwrap().contains("Updated again"));
 
-    let archive = directory.path().join("deploy.zip");
+    let archive = skills.join("deploy.zip");
     let exported = mcp.tool(19, "export_asset", json!({ "path": path, "dest": archive }));
     assert!(Path::new(exported["path"].as_str().unwrap()).is_file());
 

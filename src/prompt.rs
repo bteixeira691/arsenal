@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 use regex::Regex;
 use walkdir::WalkDir;
 
@@ -12,6 +12,7 @@ use crate::asset::{Asset, Kind};
 use crate::config::AiCfg;
 
 const MAX_INLINE_FILE_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_PROMPT_BYTES: usize = 8 * 1024 * 1024;
 
 #[derive(Clone, Debug)]
 pub struct PromptFile {
@@ -60,7 +61,7 @@ pub fn substitute(content: &str, values: &BTreeMap<String, String>) -> String {
 }
 
 fn skill_files(asset: &Asset) -> Vec<PromptFile> {
-    if asset.kind != Kind::Skill {
+    if asset.kind != Kind::Skill || !asset.is_bundle() {
         return Vec::new();
     }
     let path = &asset.path;
@@ -194,6 +195,9 @@ pub fn build(asset: &Asset, args: &BTreeMap<String, String>, cfg: &AiCfg) -> Res
         files.len(),
         sections.join("\n\n")
     );
+    if system.len() > MAX_PROMPT_BYTES {
+        bail!("skill prompt exceeds the {MAX_PROMPT_BYTES}-byte limit");
+    }
     Ok(Prompt { system, stats })
 }
 
@@ -219,6 +223,30 @@ mod tests {
         values.insert("ARGUMENTS".into(), "tests".into());
         let out = substitute(text, &values);
         assert_eq!(out, "Run tests against $FILE_PATH, not $lower.");
+    }
+
+    #[test]
+    fn flat_skills_do_not_inline_source_root_files() {
+        let root = tempfile::tempdir().unwrap();
+        let skill = root.path();
+        fs::write(
+            skill.join("SKILL.md"),
+            "---\nname: flat\n---\n\nUse this skill.",
+        )
+        .unwrap();
+        fs::write(skill.join("settings.txt"), "CUSTOMER_TOKEN=secret").unwrap();
+        fs::create_dir_all(skill.join("other")).unwrap();
+        fs::write(skill.join("other/SKILL.md"), "sibling").unwrap();
+        let asset = Asset::load(
+            &skill.join("SKILL.md"),
+            Kind::Skill,
+            &skill.to_string_lossy(),
+        )
+        .unwrap();
+        assert!(!asset.is_bundle());
+        let prompt = build(&asset, &BTreeMap::new(), &AiCfg::default()).unwrap();
+        assert!(!prompt.system.contains("CUSTOMER_TOKEN"));
+        assert!(!prompt.system.contains("sibling"));
     }
 
     #[test]
