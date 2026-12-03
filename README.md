@@ -418,7 +418,8 @@ stdout carries JSON-RPC only and warnings go to stderr.
 MCP is stricter than the CLI about filesystem boundaries: `export_asset` may
 only write inside a configured source or the Arsenal exports directory
 (`${XDG_DATA_HOME:-~/.local/share}/arsenal/exports`), `import_asset` may only
-read from those locations, and `install_asset` rejects `file://` repositories.
+read from those locations, and `install_asset` accepts only public
+HTTP(S)/SSH/git repositories (no `file://`, loopback, or private hosts).
 Symlinked skill entrypoints and bundle files are rejected during install/import.
 Use the CLI when you intentionally need to read or write elsewhere.
 

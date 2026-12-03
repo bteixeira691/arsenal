@@ -449,9 +449,9 @@ impl Server {
     fn install_asset(&self, args: &Value) -> ToolResult {
         let _lock = lock_named("install")?;
         let url = required_str(args, "url")?;
-        if url.trim().to_ascii_lowercase().starts_with("file://") {
+        if !mcp_install_url_allowed(&url) {
             return Err(ToolError::invalid(
-                "MCP install does not accept file:// repositories; use the CLI",
+                "MCP install accepts only public HTTP(S)/SSH/git repositories; use the CLI for local or private hosts",
             ));
         }
         let kind = optional_kind(args)?.unwrap_or(Kind::Skill);
@@ -1546,6 +1546,47 @@ fn required_u32(args: &Value, key: &str) -> std::result::Result<u32, ToolError> 
 fn data_root(name: &str) -> PathBuf {
     config::data_dir().join(name)
 }
+fn mcp_install_url_allowed(url: &str) -> bool {
+    let url = url.trim();
+    let lower = url.to_ascii_lowercase();
+    if lower.starts_with("file://") {
+        return false;
+    }
+    let host = if let Some((_, rest)) = url.split_once("://") {
+        rest.split(['/', ':']).next().unwrap_or("")
+    } else if let Some(rest) = url.strip_prefix("git@") {
+        rest.split(':').next().unwrap_or("")
+    } else {
+        return false;
+    };
+    let host = host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if host.is_empty()
+        || host == "localhost"
+        || host == "::1"
+        || host == "0.0.0.0"
+        || host.starts_with("127.")
+        || host.starts_with("10.")
+        || host.starts_with("192.168.")
+        || host.starts_with("169.254.")
+        || host.ends_with(".local")
+    {
+        return false;
+    }
+    if let Some(rest) = host.strip_prefix("172.")
+        && let Some(octet) = rest
+            .split('.')
+            .next()
+            .and_then(|value| value.parse::<u8>().ok())
+        && (16..=31).contains(&octet)
+    {
+        return false;
+    }
+    true
+}
 
 fn read_text_limited(path: &Path) -> std::result::Result<String, ToolError> {
     let metadata =
@@ -1830,6 +1871,17 @@ mod tests {
         );
         assert_eq!(deleted["deleted"], true);
         assert!(!Path::new(directory.path()).join("deploy-service").exists());
+    }
+
+    #[test]
+    fn install_url_policy_blocks_local_and_private_hosts() {
+        assert!(mcp_install_url_allowed("https://github.com/owner/repo"));
+        assert!(mcp_install_url_allowed("git@github.com:owner/repo.git"));
+        assert!(!mcp_install_url_allowed("file:///tmp/repo"));
+        assert!(!mcp_install_url_allowed("http://127.0.0.1:8080/x.git"));
+        assert!(!mcp_install_url_allowed("https://192.168.1.2/repo"));
+        assert!(!mcp_install_url_allowed("https://[::1]/repo"));
+        assert!(!mcp_install_url_allowed("https://printer.local/repo"));
     }
 
     #[test]
