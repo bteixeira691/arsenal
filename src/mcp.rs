@@ -267,7 +267,7 @@ impl Server {
     fn create_asset(&self, args: &Value) -> ToolResult {
         let kind = required_kind(args)?;
         let name = required_str(args, "name")?;
-        asset::validate_name(&name)?;
+        asset::validate_name(&name).map_err(ToolError::invalid)?;
         let description = optional_str(args, "description")?.unwrap_or_default();
         let source = self.choose_source(kind, optional_str(args, "dest")?)?;
         let path = asset::asset_path(&source, kind, &name);
@@ -497,8 +497,9 @@ impl Server {
         let asset = resolve_asset(&assets, args)?;
         let dest = required_str(args, "dest")?;
         let format_arg = optional_str(args, "format")?.unwrap_or_else(|| "zip".into());
-        let format = transfer::Format::parse(&format_arg)
-            .ok_or_else(|| format!("format must be zip or dir, got `{format_arg}`"))?;
+        let format = transfer::Format::parse(&format_arg).ok_or_else(|| {
+            ToolError::invalid(format!("format must be zip or dir, got `{format_arg}`"))
+        })?;
         let force = optional_bool(args, "force")?.unwrap_or(false);
         let path = transfer::export_asset(
             asset,
@@ -523,7 +524,7 @@ impl Server {
         let conflict = transfer::Conflict::parse(
             &optional_str(args, "on_conflict")?.unwrap_or_else(|| "skip".into()),
         )
-        .ok_or_else(|| "on_conflict must be skip, overwrite, or rename".to_string())?;
+        .ok_or_else(|| ToolError::invalid("on_conflict must be skip, overwrite, or rename"))?;
         let dry_run = optional_bool(args, "dry_run")?.unwrap_or(false);
         let allow_invalid = optional_bool(args, "allow_invalid")?.unwrap_or(false);
         let report = transfer::import_path(
