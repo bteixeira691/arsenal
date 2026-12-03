@@ -202,71 +202,92 @@ pub fn export_asset(
 }
 
 fn export_dir(asset: &Asset, destination: &Path) -> Result<()> {
+    let parent = destination
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
     if asset.kind == Kind::Skill {
-        let staging = destination.with_extension("arsenal-export");
-        let _ = fs::remove_dir_all(&staging);
+        let staging = tempfile::Builder::new()
+            .prefix(".arsenal-export-")
+            .tempdir_in(parent)?;
         if is_skill_bundle(asset) {
             let source = asset
                 .path
                 .parent()
                 .ok_or_else(|| anyhow::anyhow!("SKILL.md has no parent directory"))?;
-            asset::copy_tree(source, &staging).map_err(anyhow::Error::msg)?;
+            asset::copy_tree(source, staging.path()).map_err(anyhow::Error::msg)?;
         } else {
-            fs::create_dir_all(&staging)?;
-            fs::copy(&asset.path, staging.join("SKILL.md")).with_context(|| {
-                format!("copying {} to {}", asset.path.display(), staging.display())
+            fs::copy(&asset.path, staging.path().join("SKILL.md")).with_context(|| {
+                format!(
+                    "copying {} to {}",
+                    asset.path.display(),
+                    staging.path().display()
+                )
             })?;
         }
-        fs::rename(&staging, destination)
+        fs::rename(staging.path(), destination)
             .with_context(|| format!("moving export into {}", destination.display()))?;
     } else {
-        fs::copy(&asset.path, destination).with_context(|| {
+        let temporary = tempfile::NamedTempFile::new_in(parent)?;
+        fs::copy(&asset.path, temporary.path()).with_context(|| {
             format!(
                 "copying {} to {}",
                 asset.path.display(),
                 destination.display()
             )
         })?;
+        temporary
+            .persist(destination)
+            .map_err(|error| error.error)
+            .with_context(|| format!("installing {}", destination.display()))?;
     }
     Ok(())
 }
 
 fn export_zip(asset: &Asset, destination: &Path, slug: &str) -> Result<()> {
-    let temporary = destination.with_extension("arsenal-export");
-    let file =
-        File::create(&temporary).with_context(|| format!("creating {}", temporary.display()))?;
-    let mut writer = ZipWriter::new(file);
+    let parent = destination
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+    let temporary = tempfile::NamedTempFile::new_in(parent)?;
+    {
+        let mut writer = ZipWriter::new(temporary.as_file());
 
-    if is_skill_bundle(asset) {
-        let source = asset
-            .path
-            .parent()
-            .ok_or_else(|| anyhow::anyhow!("SKILL.md has no parent directory"))?;
-        for path in bundle_files(source)? {
-            let relative = path
-                .strip_prefix(source)
-                .map(|path| path.to_string_lossy().replace('\\', "/"))
-                .unwrap_or_default();
+        if is_skill_bundle(asset) {
+            let source = asset
+                .path
+                .parent()
+                .ok_or_else(|| anyhow::anyhow!("SKILL.md has no parent directory"))?;
+            for path in bundle_files(source)? {
+                let relative = path
+                    .strip_prefix(source)
+                    .map(|path| path.to_string_lossy().replace('\\', "/"))
+                    .unwrap_or_default();
+                writer
+                    .start_file(format!("{slug}/{relative}"), zip_options(&path))
+                    .with_context(|| format!("adding {relative}"))?;
+                let bytes = fs::read(&path)?;
+                writer.write_all(&bytes)?;
+            }
+        } else if asset.kind == Kind::Skill {
             writer
-                .start_file(format!("{slug}/{relative}"), zip_options(&path))
-                .with_context(|| format!("adding {relative}"))?;
-            let bytes = fs::read(&path)?;
-            writer.write_all(&bytes)?;
+                .start_file(format!("{slug}/SKILL.md"), zip_options(&asset.path))
+                .with_context(|| format!("adding {slug}/SKILL.md"))?;
+            writer.write_all(&fs::read(&asset.path)?)?;
+        } else {
+            writer
+                .start_file(format!("{slug}.md"), zip_options(&asset.path))
+                .with_context(|| format!("adding {slug}.md"))?;
+            writer.write_all(&fs::read(&asset.path)?)?;
         }
-    } else if asset.kind == Kind::Skill {
-        writer
-            .start_file(format!("{slug}/SKILL.md"), zip_options(&asset.path))
-            .with_context(|| format!("adding {slug}/SKILL.md"))?;
-        writer.write_all(&fs::read(&asset.path)?)?;
-    } else {
-        writer
-            .start_file(format!("{slug}.md"), zip_options(&asset.path))
-            .with_context(|| format!("adding {slug}.md"))?;
-        writer.write_all(&fs::read(&asset.path)?)?;
+        writer.finish().context("finalizing zip archive")?;
     }
-    writer.finish().context("finalizing zip archive")?;
-    fs::rename(&temporary, destination)
-        .with_context(|| format!("moving archive into {}", destination.display()))?;
+    temporary
+        .persist(destination)
+        .map_err(|error| error.error)
+        .with_context(|| format!("installing archive {}", destination.display()))?;
     Ok(())
 }
 
@@ -292,6 +313,7 @@ fn extract_zip(source: &Path, destination: &Path) -> Result<()> {
         );
     }
     let mut total = 0u64;
+    let mut extracted = 0usize;
     for index in 0..archive.len() {
         let mut entry = archive.by_index(index)?;
         if entry.is_dir() {
@@ -328,7 +350,20 @@ fn extract_zip(source: &Path, destination: &Path) -> Result<()> {
         let mode = entry.unix_mode();
         let mut output =
             File::create(&target).with_context(|| format!("creating {}", target.display()))?;
-        io::copy(&mut entry, &mut output)?;
+        let mut limited = std::io::Read::take(&mut entry, MAX_ZIP_FILE_BYTES + 1);
+        let written = io::copy(&mut limited, &mut output)
+            .with_context(|| format!("extracting {}", entry.name()))?;
+        if written > MAX_ZIP_FILE_BYTES {
+            bail!(
+                "archive entry `{}` expands beyond {MAX_ZIP_FILE_BYTES} bytes",
+                entry.name()
+            );
+        }
+        total = total.saturating_add(written);
+        if total > MAX_ZIP_TOTAL_BYTES {
+            bail!("archive expands beyond {MAX_ZIP_TOTAL_BYTES} bytes");
+        }
+        extracted += 1;
         drop(output);
         #[cfg(unix)]
         if let Some(mode) = mode {
@@ -336,7 +371,7 @@ fn extract_zip(source: &Path, destination: &Path) -> Result<()> {
             fs::set_permissions(&target, fs::Permissions::from_mode(mode & 0o777))?;
         }
     }
-    if total == 0 {
+    if extracted == 0 {
         bail!("archive contains no files");
     }
     Ok(())
@@ -511,8 +546,7 @@ pub fn import_path(
             dest_root.join(format!("{slug}.md"))
         };
         let mut destination = base.clone();
-        let mut existed = destination.exists();
-        if existed {
+        if destination.exists() {
             match conflict {
                 Conflict::Skip => {
                     report.skipped += 1;
@@ -526,24 +560,14 @@ pub fn import_path(
                     });
                     continue;
                 }
-                Conflict::Overwrite => {
-                    if !dry_run {
-                        let _ = history::snapshot_before_write(
-                            history_root,
-                            &destination,
-                            "before import overwrite",
-                            history_cfg,
-                        );
-                        asset::trash_path(&destination, trash).map_err(anyhow::Error::msg)?;
-                    }
-                }
+                Conflict::Overwrite => {}
                 Conflict::Rename => {
                     destination = unique_destination(base.clone(), kind);
-                    existed = destination.exists();
                 }
             }
         }
 
+        let existed = destination.exists();
         let action = if existed {
             "overwritten"
         } else if destination != base {
@@ -551,31 +575,32 @@ pub fn import_path(
         } else {
             "imported"
         };
-        if !dry_run {
-            fs::create_dir_all(&dest_root)
-                .with_context(|| format!("creating {}", dest_root.display()))?;
-            if kind == Kind::Skill {
-                let directory = candidate
-                    .parent()
-                    .ok_or_else(|| anyhow::anyhow!("SKILL.md has no parent"))?;
-                asset::copy_tree(directory, &destination)
-                    .map_err(anyhow::Error::msg)
-                    .with_context(|| {
-                        format!(
-                            "copying {} to {}",
-                            directory.display(),
-                            destination.display()
-                        )
-                    })?;
-            } else {
-                fs::copy(&candidate, &destination).with_context(|| {
-                    format!(
-                        "copying {} to {}",
-                        candidate.display(),
-                        destination.display()
-                    )
-                })?;
-            }
+        if !dry_run
+            && let Err(error) = install_candidate(
+                &candidate,
+                kind,
+                &destination,
+                existed,
+                &dest_root,
+                history_root,
+                history_cfg,
+                trash,
+            )
+        {
+            report.failed += 1;
+            report.imported.push(Imported {
+                kind: kind.as_str(),
+                name: asset.name.clone(),
+                source: candidate.display().to_string(),
+                path: None,
+                action: "failed".into(),
+                diagnostics: vec![Diagnostic {
+                    severity: lint::Severity::Error,
+                    field: "copy".into(),
+                    message: format!("{error:#}"),
+                }],
+            });
+            continue;
         }
         report.imported.push(Imported {
             kind: kind.as_str(),
@@ -592,6 +617,85 @@ pub fn import_path(
     }
 
     Ok(report)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn install_candidate(
+    candidate: &Path,
+    kind: Kind,
+    destination: &Path,
+    existed: bool,
+    dest_root: &Path,
+    history_root: &Path,
+    history_cfg: &crate::config::HistoryCfg,
+    trash: &Path,
+) -> Result<()> {
+    fs::create_dir_all(dest_root).with_context(|| format!("creating {}", dest_root.display()))?;
+    if kind == Kind::Skill {
+        let source = candidate
+            .parent()
+            .ok_or_else(|| anyhow::anyhow!("SKILL.md has no parent"))?;
+        let staging = tempfile::Builder::new()
+            .prefix(".arsenal-import-")
+            .tempdir_in(dest_root)?;
+        asset::copy_tree(source, staging.path())
+            .map_err(anyhow::Error::msg)
+            .with_context(|| format!("staging {}", source.display()))?;
+        let trashed = if existed {
+            let _ = history::snapshot_before_write(
+                history_root,
+                destination,
+                true,
+                "before import overwrite",
+                history_cfg,
+            );
+            Some(
+                asset::trash_path(destination, trash)
+                    .map_err(anyhow::Error::msg)
+                    .with_context(|| format!("trashing {}", destination.display()))?,
+            )
+        } else {
+            None
+        };
+        match fs::rename(staging.path(), destination) {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                if let Some(previous) = trashed {
+                    let _ = fs::rename(previous, destination);
+                }
+                Err(error).with_context(|| format!("installing {}", destination.display()))
+            }
+        }
+    } else {
+        let temporary = tempfile::NamedTempFile::new_in(dest_root)?;
+        fs::copy(candidate, temporary.path())
+            .with_context(|| format!("staging {}", candidate.display()))?;
+        let trashed = if existed {
+            let _ = history::snapshot_before_write(
+                history_root,
+                destination,
+                false,
+                "before import overwrite",
+                history_cfg,
+            );
+            Some(
+                asset::trash_path(destination, trash)
+                    .map_err(anyhow::Error::msg)
+                    .with_context(|| format!("trashing {}", destination.display()))?,
+            )
+        } else {
+            None
+        };
+        match temporary.persist(destination) {
+            Ok(_) => Ok(()),
+            Err(error) => {
+                if let Some(previous) = trashed {
+                    let _ = fs::rename(previous, destination);
+                }
+                Err(error.error).with_context(|| format!("installing {}", destination.display()))
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -712,6 +816,62 @@ mod tests {
             .map(|index| zip.by_index(index).unwrap().name().to_string())
             .collect();
         assert!(names.contains(&"flat/SKILL.md".to_string()));
+    }
+
+    #[test]
+    fn importing_a_skill_into_its_own_root_overwrites_safely() {
+        let work = tempfile::tempdir().unwrap();
+        let root = work.path().join("skills");
+        fs::create_dir_all(&root).unwrap();
+        let path = setup_skill(&root);
+        fs::write(path.parent().unwrap().join("keep.txt"), "KEEP").unwrap();
+        let source = Source::new(Kind::Skill, root.to_string_lossy());
+        let report = import_path(
+            &root,
+            Kind::Skill,
+            &source,
+            Conflict::Overwrite,
+            false,
+            false,
+            &LintCfg::default(),
+            &crate::config::HistoryCfg::default(),
+            &work.path().join("history"),
+            &work.path().join("data"),
+        )
+        .unwrap();
+        assert_eq!(report.failed, 0);
+        assert_eq!(report.imported[0].action, "overwritten");
+        assert!(root.join("demo/SKILL.md").is_file());
+        assert_eq!(
+            fs::read_to_string(root.join("demo/keep.txt")).unwrap(),
+            "KEEP"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn export_ignores_staging_symlink() {
+        let work = tempfile::tempdir().unwrap();
+        let file = work.path().join("helper.md");
+        fs::write(&file, "---\nname: helper\ndescription: test\n---\n\nbody").unwrap();
+        let asset = Asset::load(&file, Kind::Agent, "test").unwrap();
+        let destination = work.path().join("exports");
+        fs::create_dir_all(&destination).unwrap();
+        let victim = work.path().join("victim.md");
+        fs::write(&victim, "KEEP-ME").unwrap();
+        let staging = destination.join("helper.arsenal-export");
+        std::os::unix::fs::symlink(&victim, &staging).unwrap();
+        let exported = export_asset(
+            &asset,
+            &destination.join("helper.zip"),
+            Format::Zip,
+            false,
+            &work.path().join("trash"),
+        )
+        .unwrap();
+        assert!(exported.is_file());
+        assert!(!exported.is_symlink());
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "KEEP-ME");
     }
 
     #[test]

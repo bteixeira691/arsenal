@@ -686,8 +686,29 @@ fn lint_command(
     }
     let indices: Vec<usize> =
         if let Some(query) = query.map(str::trim).filter(|query| !query.is_empty()) {
-            let matcher = SkimMatcherV2::default();
-            search::select(&report.assets, kind, query, SortMode::Kind, false, &matcher)
+            let target = canonical_or(&config::expand_path(query));
+            let exact: Vec<usize> = report
+                .assets
+                .iter()
+                .enumerate()
+                .filter(|(_, asset)| kind.is_none_or(|kind| asset.kind == kind))
+                .filter(|(_, asset)| {
+                    asset.name.eq_ignore_ascii_case(query)
+                        || canonical_or(&asset.path) == target
+                        || (asset.kind == Kind::Skill
+                            && asset
+                                .path
+                                .parent()
+                                .is_some_and(|parent| canonical_or(parent) == target))
+                })
+                .map(|(index, _)| index)
+                .collect();
+            if exact.is_empty() {
+                let matcher = SkimMatcherV2::default();
+                search::select(&report.assets, kind, query, SortMode::Kind, false, &matcher)
+            } else {
+                exact
+            }
         } else {
             report
                 .assets
@@ -752,7 +773,7 @@ fn lint_command(
 
 fn history_command(cfg: &Config, query: &str, kind: Option<Kind>, json: bool) -> Result<()> {
     let asset = resolve_asset(cfg, query, kind)?;
-    let snapshots = history::list(&history_root(), &asset.path)
+    let snapshots = history::list(&history_root(), &asset.path, asset.is_bundle())
         .with_context(|| format!("reading history for {}", asset.path.display()))?;
     if json {
         for snapshot in &snapshots {
@@ -784,7 +805,7 @@ fn diff_command(
     to: Option<u32>,
 ) -> Result<()> {
     let asset = resolve_asset(cfg, query, kind)?;
-    let diff = history::diff(&history_root(), &asset.path, from, to)?;
+    let diff = history::diff(&history_root(), &asset.path, asset.is_bundle(), from, to)?;
     print!("{diff}");
     if !diff.ends_with('\n') {
         println!();
@@ -797,9 +818,10 @@ fn restore_command(cfg: &Config, query: &str, kind: Option<Kind>, version: u32) 
     let snapshot = history::restore(
         &history_root(),
         &asset.path,
+        asset.is_bundle(),
         version,
         &cfg.history,
-        &trash_root(),
+        &config::data_dir(),
     )?;
     println!(
         "restored {} {} to v{} ({} file(s))",
@@ -825,7 +847,7 @@ fn export_command(
         .ok_or_else(|| anyhow::anyhow!("unknown format `{format}` (zip or dir)"))?;
     let destination =
         to.unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
-    let path = transfer::export_asset(&asset, &destination, format, force, &trash_root())?;
+    let path = transfer::export_asset(&asset, &destination, format, force, &config::data_dir())?;
     println!(
         "exported {} {} -> {}",
         asset.kind.as_str(),
@@ -865,7 +887,7 @@ fn import_command(
         &cfg.lint,
         &cfg.history,
         &history_root(),
-        &trash_root(),
+        &config::data_dir(),
     )?;
     if json {
         println!("{}", serde_json::to_string_pretty(&report)?);

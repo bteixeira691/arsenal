@@ -40,17 +40,14 @@ fn api_key(cfg: &AiCfg) -> Result<String> {
             names.push(name);
         }
     }
-    for name in names {
-        if let Ok(value) = std::env::var(name)
+    for name in &names {
+        if let Ok(value) = std::env::var(*name)
             && !value.trim().is_empty()
         {
             return Ok(value);
         }
     }
-    bail!(
-        "no API key found; set `{}` (or ARSENAL_AI_API_KEY / OPENROUTER_API_KEY / OPENAI_API_KEY)",
-        cfg.api_key_env
-    )
+    bail!("no API key found; set one of: {}", names.join(", "))
 }
 
 fn endpoint(base: &str) -> String {
@@ -198,6 +195,7 @@ fn parse_stream<R: BufRead>(
 ) -> Result<Completion> {
     let mut completion = Completion::default();
     let mut first_chunk = None;
+    let mut finished = false;
     for line in reader.lines() {
         let line = line.context("reading AI stream")?;
         let line = line.trim_end_matches('\r');
@@ -212,14 +210,16 @@ fn parse_stream<R: BufRead>(
             continue;
         }
         if data == "[DONE]" {
+            finished = true;
             break;
         }
-        let value: Value = match serde_json::from_str(data) {
-            Ok(value) => value,
-            Err(_) => continue,
-        };
+        let value: Value =
+            serde_json::from_str(data).with_context(|| format!("invalid SSE frame: {data}"))?;
         if let Some(error) = value.get("error").and_then(|error| error.get("message")) {
             bail!("AI provider error: {error}");
+        }
+        if value["choices"][0]["finish_reason"].as_str().is_some() {
+            finished = true;
         }
         merge_usage(&mut completion.usage, usage_from(&value));
         if let Some(text) = value["choices"][0]["delta"]["content"].as_str()
@@ -234,6 +234,9 @@ fn parse_stream<R: BufRead>(
     }
     if completion.text.is_empty() {
         bail!("AI provider returned an empty response");
+    }
+    if !finished {
+        bail!("AI stream ended before a completion marker");
     }
     completion.latency_ms = started.elapsed().as_millis() as u64;
     completion.ttft_ms = first_chunk;
@@ -265,6 +268,31 @@ data: [DONE]\n\n";
         let error =
             parse_stream(std::io::Cursor::new(""), Instant::now(), &mut |_| {}).unwrap_err();
         assert!(error.to_string().contains("empty"));
+    }
+
+    #[test]
+    fn rejects_truncated_streams_without_completion() {
+        let body = "data: {\"choices\":[{\"delta\":{\"content\":\"PARTIAL\"}}]}\n\n";
+        let error =
+            parse_stream(std::io::Cursor::new(body), Instant::now(), &mut |_| {}).unwrap_err();
+        assert!(error.to_string().contains("completion marker"), "{error:#}");
+    }
+
+    #[test]
+    fn rejects_malformed_sse_frames() {
+        let body = "data: {not json}\n\n";
+        let error =
+            parse_stream(std::io::Cursor::new(body), Instant::now(), &mut |_| {}).unwrap_err();
+        assert!(error.to_string().contains("invalid SSE frame"), "{error:#}");
+    }
+
+    #[test]
+    fn accepts_finish_reason_without_done() {
+        let body =
+            "data: {\"choices\":[{\"delta\":{\"content\":\"OK\"},\"finish_reason\":\"stop\"}]}\n\n";
+        let completion =
+            parse_stream(std::io::Cursor::new(body), Instant::now(), &mut |_| {}).unwrap();
+        assert_eq!(completion.text, "OK");
     }
 
     #[test]

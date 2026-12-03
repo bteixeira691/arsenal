@@ -160,7 +160,7 @@ impl Server {
             "list_test_runs" => self.list_test_runs(&arguments),
             "list_sources" => self.list_sources(),
             "server_health" => Ok(health_value(&self.cfg, &self.config_path).0),
-            _ => Err(format!("unknown tool `{name}`; call tools/list")),
+            _ => return Err(RpcError::invalid_params(format!("Unknown tool: {name}"))),
         };
 
         Ok(match outcome {
@@ -244,6 +244,17 @@ impl Server {
         }
         let document =
             content.unwrap_or_else(|| asset::template(kind, &asset::slugify(&name), &description));
+        let history_note = if existed {
+            history::snapshot_before_write(
+                &data_root("history"),
+                &path,
+                kind == Kind::Skill,
+                "mcp create overwrite",
+                &self.cfg.history,
+            )
+        } else {
+            None
+        };
         asset::write_atomic(&path, &document)
             .map_err(|error| format!("writing {}: {error}", path.display()))?;
         let actual_name = Asset::load(&path, kind, &source.path)
@@ -254,7 +265,8 @@ impl Server {
             "overwritten": existed,
             "kind": kind.as_str(),
             "name": actual_name,
-            "path": path.display().to_string()
+            "path": path.display().to_string(),
+            "history": history_note
         }))
     }
 
@@ -265,6 +277,7 @@ impl Server {
         let history_note = history::snapshot_before_write(
             &data_root("history"),
             &asset.path,
+            asset.is_bundle(),
             "mcp write",
             &self.cfg.history,
         );
@@ -288,6 +301,7 @@ impl Server {
         let history_note = history::snapshot_before_write(
             &data_root("history"),
             &asset.path,
+            asset.is_bundle(),
             "mcp delete",
             &self.cfg.history,
         );
@@ -371,7 +385,7 @@ impl Server {
     fn list_versions(&self, args: &Value) -> std::result::Result<Value, String> {
         let assets = self.scan();
         let asset = resolve_asset(&assets, args)?;
-        let versions = history::list(&data_root("history"), &asset.path)
+        let versions = history::list(&data_root("history"), &asset.path, asset.is_bundle())
             .map_err(|error| format!("{error:#}"))?;
         Ok(json!({
             "asset": asset_summary(asset),
@@ -384,8 +398,14 @@ impl Server {
         let asset = resolve_asset(&assets, args)?;
         let from = optional_u32(args, "from")?;
         let to = optional_u32(args, "to")?;
-        let diff = history::diff(&data_root("history"), &asset.path, from, to)
-            .map_err(|error| format!("{error:#}"))?;
+        let diff = history::diff(
+            &data_root("history"),
+            &asset.path,
+            asset.is_bundle(),
+            from,
+            to,
+        )
+        .map_err(|error| format!("{error:#}"))?;
         Ok(json!({
             "asset": asset_summary(asset),
             "from": from,
@@ -401,13 +421,16 @@ impl Server {
         let snapshot = history::restore(
             &data_root("history"),
             &asset.path,
+            asset.is_bundle(),
             version,
             &self.cfg.history,
-            &data_root("trash"),
+            &config::data_dir(),
         )
         .map_err(|error| format!("{error:#}"))?;
+        let restored =
+            Asset::load(&asset.path, asset.kind, &asset.source).unwrap_or_else(|_| asset.clone());
         Ok(json!({
-            "asset": asset_summary(asset),
+            "asset": asset_summary(&restored),
             "restored": snapshot.version,
             "files": snapshot.files.len(),
             "trash": data_root("trash").display().to_string()
@@ -418,15 +441,16 @@ impl Server {
         let assets = self.scan();
         let asset = resolve_asset(&assets, args)?;
         let dest = required_str(args, "dest")?;
-        let format = transfer::Format::parse(&optional_str(args, "format")?.unwrap_or_default())
-            .unwrap_or(transfer::Format::Zip);
+        let format_arg = optional_str(args, "format")?.unwrap_or_else(|| "zip".into());
+        let format = transfer::Format::parse(&format_arg)
+            .ok_or_else(|| format!("format must be zip or dir, got `{format_arg}`"))?;
         let force = optional_bool(args, "force")?.unwrap_or(false);
         let path = transfer::export_asset(
             asset,
             &config::expand_path(&dest),
             format,
             force,
-            &data_root("trash"),
+            &config::data_dir(),
         )
         .map_err(|error| format!("{error:#}"))?;
         Ok(json!({
@@ -457,9 +481,12 @@ impl Server {
             &self.cfg.lint,
             &self.cfg.history,
             &data_root("history"),
-            &data_root("trash"),
+            &config::data_dir(),
         )
         .map_err(|error| format!("{error:#}"))?;
+        if report.failed > 0 {
+            return Err(serde_json::to_string(&report).map_err(|error| error.to_string())?);
+        }
         serde_json::to_value(report).map_err(|error| error.to_string())
     }
 

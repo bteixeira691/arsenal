@@ -535,6 +535,7 @@ pub struct LintState {
 pub struct HistoryState {
     pub label: String,
     pub path: PathBuf,
+    pub bundle: bool,
     pub entries: Vec<history::Snapshot>,
     pub selected: usize,
     pub confirm_restore: bool,
@@ -871,8 +872,9 @@ impl App {
             return;
         };
         let path = asset.path.clone();
+        let bundle = asset.is_bundle();
         let label = format!("{} {}", asset.kind.as_str(), asset.name);
-        match history::list(&self.data_dir.join("history"), &path) {
+        match history::list(&self.data_dir.join("history"), &path, bundle) {
             Ok(entries) if entries.is_empty() => {
                 self.set_status(format!("No history for {label}"), Level::Warning);
             }
@@ -880,6 +882,7 @@ impl App {
                 self.history_view = Some(HistoryState {
                     label,
                     path,
+                    bundle,
                     entries,
                     selected: 0,
                     confirm_restore: false,
@@ -954,7 +957,7 @@ impl App {
             }
             KeyCode::Char('r') => view.confirm_restore = true,
             KeyCode::Char('n') => view.confirm_restore = false,
-            KeyCode::Char('y') => {
+            KeyCode::Char('y') if view.confirm_restore => {
                 let Some(view) = self.history_view.take() else {
                     return;
                 };
@@ -965,6 +968,7 @@ impl App {
                 match history::restore(
                     &self.data_dir.join("history"),
                     &view.path,
+                    view.bundle,
                     version,
                     &self.cfg.history,
                     &self.data_dir,
@@ -1059,7 +1063,9 @@ impl App {
                 let imported = report
                     .imported
                     .iter()
-                    .filter(|item| item.action != "skipped" && item.action != "invalid")
+                    .filter(|item| {
+                        matches!(item.action.as_str(), "imported" | "renamed" | "overwritten")
+                    })
                     .count();
                 let level = if report.failed > 0 {
                     Level::Error
@@ -1745,6 +1751,10 @@ impl App {
     }
 
     fn save_editor(&mut self) {
+        let bundle = self
+            .current()
+            .map(|asset| asset.is_bundle())
+            .unwrap_or(false);
         let Some(editor) = self.editor.as_ref() else {
             return;
         };
@@ -1753,6 +1763,7 @@ impl App {
         let history_note = history::snapshot_before_write(
             &self.data_dir.join("history"),
             &path,
+            bundle,
             "edit",
             &self.cfg.history,
         );
@@ -2304,9 +2315,16 @@ impl App {
     }
 
     fn perform_delete(&mut self, path: &Path, label: &str) {
+        let bundle = self
+            .assets
+            .iter()
+            .find(|asset| paths_equal(&asset.path, path))
+            .map(Asset::is_bundle)
+            .unwrap_or(false);
         let _ = history::snapshot_before_write(
             &self.data_dir.join("history"),
             path,
+            bundle,
             "delete",
             &self.cfg.history,
         );

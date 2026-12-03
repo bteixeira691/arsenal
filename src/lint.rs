@@ -133,6 +133,7 @@ pub fn lint(asset: &Asset, cfg: &LintCfg) -> Report {
             ));
         }
         if asset.kind == Kind::Skill
+            && asset.is_bundle()
             && let Some(directory) = asset.path.parent().and_then(|p| p.file_name())
         {
             let directory = directory.to_string_lossy();
@@ -348,6 +349,27 @@ mod tests {
                 .diagnostics
                 .iter()
                 .any(|d| d.field == "name" && d.message.contains("reserved"))
+        );
+    }
+
+    #[test]
+    fn flat_skills_do_not_get_a_directory_mismatch_warning() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("flat.md");
+        std::fs::write(
+            &path,
+            "---\nname: flat\ndescription: Use when flat\ntags: test\n---\n\nA sufficiently detailed body for the flat skill.",
+        )
+        .unwrap();
+        let asset = Asset::load(&path, Kind::Skill, &directory.path().to_string_lossy()).unwrap();
+        let report = lint(&asset, &LintCfg::default());
+        assert!(
+            !report
+                .diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.message.contains("does not match")),
+            "{:?}",
+            report.diagnostics
         );
     }
 

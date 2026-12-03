@@ -3,7 +3,7 @@
 use std::collections::BTreeSet;
 use std::fs;
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
@@ -55,28 +55,25 @@ fn now_secs() -> u64 {
         .unwrap_or(0)
 }
 
-fn target(path: &Path) -> Result<Target> {
+fn target(path: &Path, bundle: bool) -> Result<Target> {
     let absolute = if path.exists() {
         fs::canonicalize(path).with_context(|| format!("resolving {}", path.display()))?
     } else {
         std::path::absolute(path).with_context(|| format!("resolving {}", path.display()))?
     };
-    let bundle = if absolute.is_dir() {
-        absolute.join("SKILL.md").is_file()
-    } else {
-        absolute.file_name().is_some_and(|name| name == "SKILL.md")
-            && absolute
-                .parent()
-                .is_some_and(|parent| parent.join("SKILL.md").is_file())
-    };
     let base = if bundle {
         if absolute.is_dir() {
             absolute.clone()
-        } else {
+        } else if absolute.file_name().is_some_and(|name| name == "SKILL.md") {
             absolute
                 .parent()
                 .map(Path::to_path_buf)
                 .ok_or_else(|| anyhow::anyhow!("SKILL.md has no parent directory"))?
+        } else {
+            bail!(
+                "bundle target `{}` is not a directory or SKILL.md",
+                path.display()
+            );
         }
     } else {
         absolute.clone()
@@ -202,13 +199,14 @@ fn collect_files(
 pub fn snapshot(
     root: &Path,
     path: &Path,
+    bundle: bool,
     summary: &str,
     cfg: &HistoryCfg,
 ) -> Result<Option<Snapshot>> {
     if !cfg.enabled {
         return Ok(None);
     }
-    let target = target(path)?;
+    let target = target(path, bundle)?;
     let files = collect_files(&target, cfg)?;
     let blob_dir = blobs_dir(root);
     fs::create_dir_all(&blob_dir).with_context(|| format!("creating {}", blob_dir.display()))?;
@@ -267,7 +265,7 @@ pub fn snapshot(
     }
     write_index(root, &target, &snapshots)?;
     if snapshots.len() != before {
-        collect_garbage(root, &snapshots)?;
+        collect_garbage(root)?;
     }
     Ok(Some(snapshot))
 }
@@ -297,11 +295,40 @@ fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-fn collect_garbage(root: &Path, snapshots: &[Snapshot]) -> Result<()> {
+fn collect_garbage(root: &Path) -> Result<()> {
     let mut referenced = BTreeSet::new();
-    for snapshot in snapshots {
-        for file in &snapshot.files {
-            referenced.insert(file.hash.clone());
+    let assets = root.join("assets");
+    let directories = match fs::read_dir(&assets) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error).with_context(|| format!("reading {}", assets.display())),
+    };
+    for directory in directories.flatten() {
+        if !directory.file_type().is_ok_and(|kind| kind.is_dir()) {
+            continue;
+        }
+        let index = directory.path().join("index.jsonl");
+        let text = match fs::read_to_string(&index) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                return Err(error).with_context(|| format!("reading {}", index.display()));
+            }
+        };
+        for (number, line) in text.lines().enumerate() {
+            if line.trim().is_empty() {
+                continue;
+            }
+            let snapshot: Snapshot = serde_json::from_str(line).with_context(|| {
+                format!(
+                    "{} line {}: invalid history record",
+                    index.display(),
+                    number + 1
+                )
+            })?;
+            for file in snapshot.files {
+                referenced.insert(file.hash);
+            }
         }
     }
     let blobs = blobs_dir(root);
@@ -320,8 +347,8 @@ fn collect_garbage(root: &Path, snapshots: &[Snapshot]) -> Result<()> {
 }
 
 /// Versions for `path`, newest first.
-pub fn list(root: &Path, path: &Path) -> Result<Vec<Snapshot>> {
-    let target = target(path)?;
+pub fn list(root: &Path, path: &Path, bundle: bool) -> Result<Vec<Snapshot>> {
+    let target = target(path, bundle)?;
     let mut snapshots = read_index(root, &target)?;
     snapshots.reverse();
     Ok(snapshots)
@@ -338,8 +365,11 @@ fn read_blob_text(root: &Path, hash: &str) -> Result<String> {
 
 fn current_contents(target: &Target) -> Result<Vec<(String, String)>> {
     if !target.bundle {
-        let text = fs::read_to_string(&target.path)
-            .with_context(|| format!("reading {}", target.path.display()))?;
+        let text = String::from_utf8_lossy(
+            &fs::read(&target.path)
+                .with_context(|| format!("reading {}", target.path.display()))?,
+        )
+        .into_owned();
         let name = target
             .path
             .file_name()
@@ -371,7 +401,10 @@ fn current_contents(target: &Target) -> Result<Vec<(String, String)>> {
             .strip_prefix(&target.path)
             .map(|path| path.to_string_lossy().replace('\\', "/"))
             .unwrap_or_default();
-        out.push((relative, fs::read_to_string(entry.path())?));
+        out.push((
+            relative,
+            String::from_utf8_lossy(&fs::read(entry.path())?).into_owned(),
+        ));
     }
     out.sort_by(|a, b| a.0.cmp(&b.0));
     Ok(out)
@@ -386,8 +419,14 @@ fn snapshot_contents(root: &Path, snapshot: &Snapshot) -> Result<Vec<(String, St
 }
 
 /// Unified diff between a snapshot and the working tree (or two snapshots).
-pub fn diff(root: &Path, path: &Path, from: Option<u32>, to: Option<u32>) -> Result<String> {
-    let target = target(path)?;
+pub fn diff(
+    root: &Path,
+    path: &Path,
+    bundle: bool,
+    from: Option<u32>,
+    to: Option<u32>,
+) -> Result<String> {
+    let target = target(path, bundle)?;
     let snapshots = read_index(root, &target)?;
     if snapshots.is_empty() {
         bail!("no history for {}", path.display());
@@ -477,11 +516,12 @@ pub fn diff(root: &Path, path: &Path, from: Option<u32>, to: Option<u32>) -> Res
 pub fn restore(
     root: &Path,
     path: &Path,
+    bundle: bool,
     version: u32,
     cfg: &HistoryCfg,
     trash: &Path,
 ) -> Result<Snapshot> {
-    let target = target(path)?;
+    let target = target(path, bundle)?;
     let snapshots = read_index(root, &target)?;
     let record = snapshots
         .iter()
@@ -490,10 +530,6 @@ pub fn restore(
         .ok_or_else(|| anyhow::anyhow!("version {version} not found"))?;
 
     if target.bundle {
-        if target.path.exists() {
-            let _ = snapshot(root, &target.path.join("SKILL.md"), "before restore", cfg);
-            asset::trash_path(&target.path, trash).map_err(anyhow::Error::msg)?;
-        }
         let parent = target
             .path
             .parent()
@@ -503,7 +539,9 @@ pub fn restore(
             .prefix(".arsenal-restore-")
             .tempdir_in(parent)?;
         for file in &record.files {
-            let destination = temporary.path().join(&file.path);
+            let relative = safe_relative(&file.path)
+                .ok_or_else(|| anyhow::anyhow!("snapshot contains unsafe path `{}`", file.path))?;
+            let destination = temporary.path().join(relative);
             if let Some(parent) = destination.parent() {
                 fs::create_dir_all(parent)?;
             }
@@ -511,21 +549,57 @@ pub fn restore(
             write_bytes_atomic(&destination, &bytes)?;
             set_mode(&destination, file.mode)?;
         }
+        if target.path.exists() {
+            let _ = snapshot(root, &target.path, true, "before restore", cfg);
+            asset::trash_path(&target.path, trash).map_err(anyhow::Error::msg)?;
+        }
         fs::rename(temporary.path(), &target.path)
             .with_context(|| format!("moving restored snapshot into {}", target.path.display()))?;
     } else {
-        if target.path.exists() {
-            let _ = snapshot(root, &target.path, "before restore", cfg);
-        }
         let file = record
             .files
             .first()
             .ok_or_else(|| anyhow::anyhow!("snapshot contains no files"))?;
         let bytes = read_blob(root, &file.hash)?;
-        write_bytes_atomic(&target.path, &bytes)?;
-        set_mode(&target.path, file.mode)?;
+        let parent = target
+            .path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+        let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
+        temporary.write_all(&bytes)?;
+        temporary.flush()?;
+        set_mode(temporary.path(), file.mode)?;
+        if target.path.exists() {
+            let _ = snapshot(root, &target.path, false, "before restore", cfg);
+            asset::trash_path(&target.path, trash).map_err(anyhow::Error::msg)?;
+        }
+        temporary
+            .persist(&target.path)
+            .map_err(|error| error.error)?;
     }
     Ok(record)
+}
+
+fn safe_relative(path: &str) -> Option<PathBuf> {
+    let path = Path::new(path);
+    if path.is_absolute() {
+        return None;
+    }
+    let mut clean = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::Normal(part) => clean.push(part),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => return None,
+        }
+    }
+    if clean.as_os_str().is_empty() {
+        None
+    } else {
+        Some(clean)
+    }
 }
 
 #[cfg(unix)]
@@ -548,13 +622,14 @@ fn set_mode(_path: &Path, _mode: Option<u32>) -> Result<()> {
 pub fn snapshot_before_write(
     root: &Path,
     path: &Path,
+    bundle: bool,
     summary: &str,
     cfg: &HistoryCfg,
 ) -> Option<String> {
     if !cfg.enabled {
         return None;
     }
-    match snapshot(root, path, summary, cfg) {
+    match snapshot(root, path, bundle, summary, cfg) {
         Ok(Some(snapshot)) => Some(format!("snapshot v{}", snapshot.version)),
         Ok(None) => None,
         Err(error) => Some(format!("history unavailable: {error:#}")),
@@ -587,13 +662,13 @@ mod tests {
     fn snapshots_are_deduplicated_and_listed() {
         let (root, _work, path) = setup();
         let cfg = HistoryCfg::default();
-        let first = snapshot(root.path(), &path, "create", &cfg)
+        let first = snapshot(root.path(), &path, true, "create", &cfg)
             .unwrap()
             .unwrap();
         assert_eq!(first.version, 1);
         assert_eq!(first.files.len(), 2);
         assert!(
-            snapshot(root.path(), &path, "noop", &cfg)
+            snapshot(root.path(), &path, true, "noop", &cfg)
                 .unwrap()
                 .is_none()
         );
@@ -603,10 +678,12 @@ mod tests {
             "---\nname: demo\n---\n\ntwo\n",
         )
         .unwrap();
-        let second = snapshot(root.path(), &path, "edit", &cfg).unwrap().unwrap();
+        let second = snapshot(root.path(), &path, true, "edit", &cfg)
+            .unwrap()
+            .unwrap();
         assert_eq!(second.version, 2);
 
-        let versions = list(root.path(), &path).unwrap();
+        let versions = list(root.path(), &path, true).unwrap();
         assert_eq!(versions.len(), 2);
         assert_eq!(versions[0].version, 2);
     }
@@ -615,18 +692,18 @@ mod tests {
     fn diff_and_restore_round_trip() {
         let (root, _work, path) = setup();
         let cfg = HistoryCfg::default();
-        snapshot(root.path(), &path, "create", &cfg).unwrap();
+        snapshot(root.path(), &path, true, "create", &cfg).unwrap();
         fs::write(
             path.parent().unwrap().join("SKILL.md"),
             "---\nname: demo\n---\n\ntwo\n",
         )
         .unwrap();
 
-        let diff = diff(root.path(), &path, None, None).unwrap();
+        let diff = diff(root.path(), &path, true, None, None).unwrap();
         assert!(diff.contains("-one"));
         assert!(diff.contains("+two"));
 
-        let restored = restore(root.path(), &path, 1, &cfg, &root.path().join("trash")).unwrap();
+        let restored = restore(root.path(), &path, true, 1, &cfg, root.path()).unwrap();
         assert_eq!(restored.version, 1);
         let text = fs::read_to_string(&path).unwrap();
         assert!(text.contains("one"));
@@ -637,12 +714,126 @@ mod tests {
         let (root, _work, path) = setup();
         let cfg = HistoryCfg::default();
         let directory = path.parent().unwrap();
-        snapshot(root.path(), directory, "import", &cfg)
+        snapshot(root.path(), directory, true, "import", &cfg)
             .unwrap()
             .unwrap();
-        let versions = list(root.path(), &path).unwrap();
+        let versions = list(root.path(), &path, true).unwrap();
         assert_eq!(versions.len(), 1);
         assert_eq!(versions[0].summary, "import");
+    }
+
+    #[test]
+    fn pruning_one_asset_keeps_other_assets_blobs() {
+        let (root, work, path) = setup();
+        let other = work.path().join("other");
+        fs::create_dir_all(&other).unwrap();
+        fs::write(
+            other.join("SKILL.md"),
+            "---\nname: other\n---\n\nother body\n",
+        )
+        .unwrap();
+        let other_path = other.join("SKILL.md");
+        let keep = HistoryCfg::default();
+        snapshot(root.path(), &other_path, true, "create", &keep).unwrap();
+        snapshot(root.path(), &path, true, "create", &keep).unwrap();
+
+        let prune = HistoryCfg {
+            max_versions: 1,
+            ..HistoryCfg::default()
+        };
+        for value in ["two", "three"] {
+            fs::write(
+                path.parent().unwrap().join("SKILL.md"),
+                format!("---\nname: demo\n---\n\n{value}\n"),
+            )
+            .unwrap();
+            snapshot(root.path(), &path, true, value, &prune).unwrap();
+        }
+        let versions = list(root.path(), &other_path, true).unwrap();
+        assert_eq!(versions.len(), 1);
+        restore(root.path(), &other_path, true, 1, &keep, root.path()).unwrap();
+        assert!(
+            fs::read_to_string(&other_path)
+                .unwrap()
+                .contains("other body")
+        );
+    }
+
+    #[test]
+    fn restore_rejects_unsafe_snapshot_paths() {
+        let (root, work, path) = setup();
+        let cfg = HistoryCfg::default();
+        snapshot(root.path(), &path, true, "create", &cfg).unwrap();
+
+        let asset_dir = fs::read_dir(root.path().join("assets"))
+            .unwrap()
+            .flatten()
+            .next()
+            .unwrap()
+            .path();
+        let index = asset_dir.join("index.jsonl");
+        let line = fs::read_to_string(&index).unwrap();
+        let mut value: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
+        let hash = value["files"][0]["hash"].as_str().unwrap().to_string();
+        value["files"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({
+                "path": "../../escape.md",
+                "hash": hash,
+                "size": 3,
+                "mode": 420
+            }));
+        fs::write(
+            &index,
+            format!("{}\n", serde_json::to_string(&value).unwrap()),
+        )
+        .unwrap();
+
+        let error = restore(root.path(), &path, true, 1, &cfg, root.path()).unwrap_err();
+        assert!(error.to_string().contains("unsafe path"), "{error:#}");
+        assert!(path.is_file());
+        assert!(!work.path().join("escape.md").exists());
+    }
+
+    #[test]
+    fn flat_skill_at_source_root_does_not_snapshot_siblings() {
+        let root = tempfile::tempdir().unwrap();
+        let history = tempfile::tempdir().unwrap();
+        let skills = root.path().join("skills");
+        let sibling = skills.join("other");
+        fs::create_dir_all(&sibling).unwrap();
+        fs::write(
+            skills.join("SKILL.md"),
+            "---\nname: root-skill\n---\n\nroot body\n",
+        )
+        .unwrap();
+        fs::write(
+            sibling.join("SKILL.md"),
+            "---\nname: other\n---\n\nsibling body\n",
+        )
+        .unwrap();
+        let asset = asset::Asset::load(
+            &skills.join("SKILL.md"),
+            crate::asset::Kind::Skill,
+            &skills.to_string_lossy(),
+        )
+        .unwrap();
+        assert!(!asset.is_bundle());
+        let cfg = HistoryCfg::default();
+        snapshot_before_write(history.path(), &asset.path, false, "create", &cfg);
+        fs::write(
+            skills.join("SKILL.md"),
+            "---\nname: root-skill\n---\n\nnew root body\n",
+        )
+        .unwrap();
+        snapshot_before_write(history.path(), &asset.path, false, "edit", &cfg);
+        restore(history.path(), &asset.path, false, 1, &cfg, root.path()).unwrap();
+        assert!(skills.join("SKILL.md").is_file());
+        assert_eq!(
+            fs::read_to_string(sibling.join("SKILL.md")).unwrap(),
+            "---\nname: other\n---\n\nsibling body\n"
+        );
     }
 
     #[test]
@@ -658,9 +849,9 @@ mod tests {
                 format!("---\nname: demo\n---\n\n{value}\n"),
             )
             .unwrap();
-            snapshot(root.path(), &path, value, &cfg).unwrap();
+            snapshot(root.path(), &path, true, value, &cfg).unwrap();
         }
-        let versions = list(root.path(), &path).unwrap();
+        let versions = list(root.path(), &path, true).unwrap();
         assert_eq!(versions.len(), 2);
         assert_eq!(versions[0].version, 3);
     }

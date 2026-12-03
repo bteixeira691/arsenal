@@ -290,6 +290,17 @@ impl Asset {
             self.description
         )
     }
+
+    /// True when this asset is a skill directory (`<source>/<name>/SKILL.md`)
+    /// rather than a flat Markdown file directly in the source root.
+    pub fn is_bundle(&self) -> bool {
+        self.kind == Kind::Skill
+            && self.path.file_name().is_some_and(|name| name == "SKILL.md")
+            && self
+                .path
+                .parent()
+                .is_some_and(|parent| parent != crate::config::expand_path(&self.source))
+    }
 }
 
 fn fingerprint(bytes: &[u8]) -> u64 {
