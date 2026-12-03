@@ -1,7 +1,7 @@
 //! Content-addressed snapshots for assets and skill bundles.
 
 use std::collections::BTreeSet;
-use std::fs;
+use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -25,6 +25,13 @@ pub struct FileEntry {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DirEntry {
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<u32>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Snapshot {
     pub version: u32,
     /// Unix seconds.
@@ -32,6 +39,10 @@ pub struct Snapshot {
     pub summary: String,
     pub hash: String,
     pub files: Vec<FileEntry>,
+    #[serde(default)]
+    pub dirs: Vec<DirEntry>,
+    #[serde(default)]
+    pub root_mode: Option<u32>,
 }
 
 struct Target {
@@ -91,6 +102,25 @@ fn index_dir(root: &Path, target: &Target) -> PathBuf {
 
 fn blobs_dir(root: &Path) -> PathBuf {
     root.join("blobs")
+}
+
+fn lock_history(root: &Path, shared: bool) -> Result<std::fs::File> {
+    fs::create_dir_all(root).with_context(|| format!("creating {}", root.display()))?;
+    let path = root.join(".lock");
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&path)
+        .with_context(|| format!("opening {}", path.display()))?;
+    if shared {
+        fs2::FileExt::lock_shared(&file)
+    } else {
+        fs2::FileExt::lock_exclusive(&file)
+    }
+    .with_context(|| format!("locking {}", path.display()))?;
+    Ok(file)
 }
 
 fn read_index(root: &Path, target: &Target) -> Result<Vec<Snapshot>> {
@@ -206,8 +236,65 @@ pub fn snapshot(
     if !cfg.enabled {
         return Ok(None);
     }
+    let _lock = lock_history(root, false)?;
+    snapshot_locked(root, path, bundle, summary, cfg)
+}
+
+fn collect_dirs(target: &Target) -> Result<Vec<DirEntry>> {
+    if !target.bundle {
+        return Ok(Vec::new());
+    }
+    let mut dirs = Vec::new();
+    for entry in WalkDir::new(&target.path)
+        .min_depth(1)
+        .max_depth(12)
+        .follow_links(false)
+        .into_iter()
+        .filter_entry(|entry| {
+            let name = entry.file_name().to_string_lossy();
+            !(entry.depth() > 0 && name.starts_with('.'))
+                && !matches!(
+                    name.as_ref(),
+                    "node_modules" | "target" | "vendor" | "dist" | "build" | ".git"
+                )
+        })
+    {
+        let entry = entry.with_context(|| format!("walking {}", target.path.display()))?;
+        if !entry.file_type().is_dir() {
+            continue;
+        }
+        let relative = entry
+            .path()
+            .strip_prefix(&target.path)
+            .map(|path| path.to_string_lossy().replace('\\', "/"))
+            .unwrap_or_default();
+        if relative.is_empty() {
+            continue;
+        }
+        dirs.push(DirEntry {
+            path: relative,
+            mode: entry.metadata().ok().as_ref().and_then(file_mode),
+        });
+    }
+    dirs.sort_by(|left, right| left.path.cmp(&right.path));
+    Ok(dirs)
+}
+
+fn snapshot_locked(
+    root: &Path,
+    path: &Path,
+    bundle: bool,
+    summary: &str,
+    cfg: &HistoryCfg,
+) -> Result<Option<Snapshot>> {
     let target = target(path, bundle)?;
     let files = collect_files(&target, cfg)?;
+    let dirs = collect_dirs(&target)?;
+    let root_mode = if target.bundle {
+        fs::metadata(&target.path).ok().as_ref().and_then(file_mode)
+    } else {
+        None
+    };
     let blob_dir = blobs_dir(root);
     fs::create_dir_all(&blob_dir).with_context(|| format!("creating {}", blob_dir.display()))?;
 
@@ -236,7 +323,14 @@ pub fn snapshot(
         hasher.update([0]);
         hasher.update(entry.hash.as_bytes());
         hasher.update([0]);
+        hasher.update(entry.mode.unwrap_or(0).to_le_bytes());
     }
+    for dir in &dirs {
+        hasher.update(dir.path.as_bytes());
+        hasher.update([0]);
+        hasher.update(dir.mode.unwrap_or(0).to_le_bytes());
+    }
+    hasher.update(root_mode.unwrap_or(0).to_le_bytes());
     let hash = format!("{:x}", hasher.finalize());
 
     let mut snapshots = read_index(root, &target)?;
@@ -250,6 +344,8 @@ pub fn snapshot(
         summary: summary.to_string(),
         hash,
         files: entries,
+        dirs,
+        root_mode,
     };
     snapshots.push(snapshot.clone());
 
@@ -348,6 +444,7 @@ fn collect_garbage(root: &Path) -> Result<()> {
 
 /// Versions for `path`, newest first.
 pub fn list(root: &Path, path: &Path, bundle: bool) -> Result<Vec<Snapshot>> {
+    let _lock = lock_history(root, true)?;
     let target = target(path, bundle)?;
     let mut snapshots = read_index(root, &target)?;
     snapshots.reverse();
@@ -426,6 +523,7 @@ pub fn diff(
     from: Option<u32>,
     to: Option<u32>,
 ) -> Result<String> {
+    let _lock = lock_history(root, true)?;
     let target = target(path, bundle)?;
     let snapshots = read_index(root, &target)?;
     if snapshots.is_empty() {
@@ -521,6 +619,7 @@ pub fn restore(
     cfg: &HistoryCfg,
     trash: &Path,
 ) -> Result<Snapshot> {
+    let _lock = lock_history(root, false)?;
     let target = target(path, bundle)?;
     let snapshots = read_index(root, &target)?;
     let record = snapshots
@@ -549,8 +648,20 @@ pub fn restore(
             write_bytes_atomic(&destination, &bytes)?;
             set_mode(&destination, file.mode)?;
         }
+        for dir in &record.dirs {
+            let relative = safe_relative(&dir.path)
+                .ok_or_else(|| anyhow::anyhow!("snapshot contains unsafe path `{}`", dir.path))?;
+            let destination = temporary.path().join(relative);
+            fs::create_dir_all(&destination)?;
+            set_mode(&destination, dir.mode)?;
+        }
+        if let Some(mode) = record.root_mode {
+            set_mode(temporary.path(), Some(mode))?;
+        }
         if target.path.exists() {
-            let _ = snapshot(root, &target.path, true, "before restore", cfg);
+            if cfg.enabled {
+                let _ = snapshot_locked(root, &target.path, true, "before restore", cfg);
+            }
             asset::trash_path(&target.path, trash).map_err(anyhow::Error::msg)?;
         }
         fs::rename(temporary.path(), &target.path)
@@ -572,7 +683,9 @@ pub fn restore(
         temporary.flush()?;
         set_mode(temporary.path(), file.mode)?;
         if target.path.exists() {
-            let _ = snapshot(root, &target.path, false, "before restore", cfg);
+            if cfg.enabled {
+                let _ = snapshot_locked(root, &target.path, false, "before restore", cfg);
+            }
             asset::trash_path(&target.path, trash).map_err(anyhow::Error::msg)?;
         }
         temporary
@@ -834,6 +947,38 @@ mod tests {
             fs::read_to_string(sibling.join("SKILL.md")).unwrap(),
             "---\nname: other\n---\n\nsibling body\n"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn file_and_directory_modes_are_versioned_and_restored() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let history = tempfile::tempdir().unwrap();
+        let skill = root.path().join("demo");
+        let scripts = skill.join("scripts");
+        fs::create_dir_all(&scripts).unwrap();
+        fs::write(skill.join("SKILL.md"), "---\nname: demo\n---\n\nbody\n").unwrap();
+        fs::set_permissions(&skill, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(&scripts, fs::Permissions::from_mode(0o750)).unwrap();
+        fs::set_permissions(skill.join("SKILL.md"), fs::Permissions::from_mode(0o600)).unwrap();
+        let cfg = HistoryCfg::default();
+        let path = skill.join("SKILL.md");
+        snapshot(history.path(), &path, true, "create", &cfg).unwrap();
+
+        fs::set_permissions(skill.join("SKILL.md"), fs::Permissions::from_mode(0o640)).unwrap();
+        let changed = snapshot(history.path(), &path, true, "chmod", &cfg)
+            .unwrap()
+            .expect("mode-only change creates a version");
+        assert_eq!(changed.version, 2);
+
+        restore(history.path(), &path, true, 1, &cfg, root.path()).unwrap();
+        let file_mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        let dir_mode = fs::metadata(&skill).unwrap().permissions().mode() & 0o777;
+        let scripts_mode = fs::metadata(&scripts).unwrap().permissions().mode() & 0o777;
+        assert_eq!(file_mode, 0o600);
+        assert_eq!(dir_mode, 0o700);
+        assert_eq!(scripts_mode, 0o750);
     }
 
     #[test]

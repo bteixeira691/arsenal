@@ -1,5 +1,6 @@
 //! Zip/directory export and import for assets.
 
+use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf};
@@ -314,10 +315,14 @@ fn extract_zip(source: &Path, destination: &Path) -> Result<()> {
     }
     let mut total = 0u64;
     let mut extracted = 0usize;
+    let mut seen = HashSet::new();
     for index in 0..archive.len() {
         let mut entry = archive.by_index(index)?;
         if entry.is_dir() {
             continue;
+        }
+        if entry.name().contains('\0') {
+            bail!("archive entry contains a NUL byte");
         }
         let Some(relative) = entry.enclosed_name() else {
             bail!(
@@ -325,6 +330,9 @@ fn extract_zip(source: &Path, destination: &Path) -> Result<()> {
                 entry.name()
             );
         };
+        if !seen.insert(relative.clone()) {
+            bail!("archive contains duplicate entry `{}`", entry.name());
+        }
         #[cfg(unix)]
         if let Some(mode) = entry.unix_mode()
             && mode & 0o170000 == 0o120000

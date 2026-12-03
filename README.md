@@ -303,7 +303,8 @@ flowchart TD
 
 `key` is the SHA-256 of the canonical asset path; renaming or moving a skill
 starts a new history. Identical bundles are ignored, and version numbers only
-advance when the bundle changes.
+advance when the bundle changes. File and directory modes are part of the
+snapshot hash and are restored; index updates are serialized with a lock.
 
 ```sh
 arsenal history deploy

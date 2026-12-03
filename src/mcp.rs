@@ -53,6 +53,40 @@ impl RpcError {
 
 type RpcResult = std::result::Result<Value, RpcError>;
 
+#[derive(Debug)]
+enum ToolError {
+    Invalid(String),
+    Failed(String),
+}
+
+impl ToolError {
+    fn invalid(message: impl Into<String>) -> Self {
+        ToolError::Invalid(message.into())
+    }
+}
+
+impl std::fmt::Display for ToolError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ToolError::Invalid(message) | ToolError::Failed(message) => f.write_str(message),
+        }
+    }
+}
+
+impl From<String> for ToolError {
+    fn from(message: String) -> Self {
+        ToolError::Failed(message)
+    }
+}
+
+impl From<&str> for ToolError {
+    fn from(message: &str) -> Self {
+        ToolError::Failed(message.to_string())
+    }
+}
+
+type ToolResult = std::result::Result<Value, ToolError>;
+
 pub struct Server {
     cfg: Config,
     config_path: PathBuf,
@@ -65,14 +99,22 @@ impl Server {
 
     /// Handle one JSON-RPC message. Notifications return `None`.
     pub fn handle(&mut self, request: &Value) -> Option<Value> {
-        let id = request.get("id").cloned()?;
+        if request.is_array() {
+            return Some(rpc_error(
+                Value::Null,
+                -32600,
+                "Invalid Request: batch requests are not supported".into(),
+            ));
+        }
+        let id = request.get("id").cloned();
         let Some(method) = request.get("method").and_then(Value::as_str) else {
             return Some(rpc_error(
-                id,
+                id.unwrap_or(Value::Null),
                 -32600,
                 "Invalid Request: missing method".into(),
             ));
         };
+        let id = id?;
         let params = request.get("params").cloned().unwrap_or_else(|| json!({}));
 
         let outcome = match method {
@@ -165,7 +207,10 @@ impl Server {
 
         Ok(match outcome {
             Ok(value) => tool_text(value, false),
-            Err(message) => tool_text(Value::String(message), true),
+            Err(ToolError::Invalid(message)) => {
+                return Err(RpcError::invalid_params(message));
+            }
+            Err(ToolError::Failed(message)) => tool_text(Value::String(message), true),
         })
     }
 
@@ -177,7 +222,7 @@ impl Server {
         report.assets
     }
 
-    fn list_assets(&self, args: &Value) -> std::result::Result<Value, String> {
+    fn list_assets(&self, args: &Value) -> ToolResult {
         let kind = optional_kind(args)?;
         let query = optional_str(args, "query")?.unwrap_or_default();
         let content = optional_bool(args, "content")?.unwrap_or(self.cfg.search.content);
@@ -202,7 +247,7 @@ impl Server {
         }))
     }
 
-    fn read_asset(&self, args: &Value) -> std::result::Result<Value, String> {
+    fn read_asset(&self, args: &Value) -> ToolResult {
         let assets = self.scan();
         let asset = resolve_asset(&assets, args)?;
         let content = fs::read_to_string(&asset.path)
@@ -219,7 +264,7 @@ impl Server {
         Ok(result)
     }
 
-    fn create_asset(&self, args: &Value) -> std::result::Result<Value, String> {
+    fn create_asset(&self, args: &Value) -> ToolResult {
         let kind = required_kind(args)?;
         let name = required_str(args, "name")?;
         asset::validate_name(&name)?;
@@ -228,10 +273,10 @@ impl Server {
         let path = asset::asset_path(&source, kind, &name);
         let existed = path.exists();
         if existed && !optional_bool(args, "overwrite")?.unwrap_or(false) {
-            return Err(format!(
+            return Err(ToolError::invalid(format!(
                 "{} already exists; pass overwrite: true to replace it",
                 path.display()
-            ));
+            )));
         }
         let content = match args.get("content") {
             None | Some(Value::Null) => None,
@@ -270,10 +315,20 @@ impl Server {
         }))
     }
 
-    fn write_asset(&self, args: &Value) -> std::result::Result<Value, String> {
+    fn write_asset(&self, args: &Value) -> ToolResult {
         let content = required_text(args, "content")?;
         let assets = self.scan();
         let asset = resolve_asset(&assets, args)?;
+        let expected = asset.fingerprint;
+        let _lock = lock_asset(&asset.path)?;
+        let current = fs::read(&asset.path)
+            .map_err(|error| format!("reading {}: {error}", asset.path.display()))?;
+        if asset::fingerprint_bytes(&current) != expected {
+            return Err(ToolError::invalid(format!(
+                "`{}` changed since it was read; rescan and retry",
+                asset.path.display()
+            )));
+        }
         let history_note = history::snapshot_before_write(
             &data_root("history"),
             &asset.path,
@@ -293,7 +348,7 @@ impl Server {
         }))
     }
 
-    fn delete_asset(&self, args: &Value) -> std::result::Result<Value, String> {
+    fn delete_asset(&self, args: &Value) -> ToolResult {
         let assets = self.scan();
         let asset = resolve_asset(&assets, args)?;
         let purge = optional_bool(args, "purge")?.unwrap_or(false);
@@ -329,7 +384,7 @@ impl Server {
         }))
     }
 
-    fn install_asset(&self, args: &Value) -> std::result::Result<Value, String> {
+    fn install_asset(&self, args: &Value) -> ToolResult {
         let url = required_str(args, "url")?;
         let kind = optional_kind(args)?.unwrap_or(Kind::Skill);
         let source = match optional_str(args, "dest")? {
@@ -369,7 +424,7 @@ impl Server {
         }))
     }
 
-    fn lint_asset(&self, args: &Value) -> std::result::Result<Value, String> {
+    fn lint_asset(&self, args: &Value) -> ToolResult {
         let assets = self.scan();
         let asset = resolve_asset(&assets, args)?;
         let report = lint::lint(asset, &self.cfg.lint);
@@ -382,7 +437,7 @@ impl Server {
         }))
     }
 
-    fn list_versions(&self, args: &Value) -> std::result::Result<Value, String> {
+    fn list_versions(&self, args: &Value) -> ToolResult {
         let assets = self.scan();
         let asset = resolve_asset(&assets, args)?;
         let versions = history::list(&data_root("history"), &asset.path, asset.is_bundle())
@@ -393,7 +448,7 @@ impl Server {
         }))
     }
 
-    fn diff_version(&self, args: &Value) -> std::result::Result<Value, String> {
+    fn diff_version(&self, args: &Value) -> ToolResult {
         let assets = self.scan();
         let asset = resolve_asset(&assets, args)?;
         let from = optional_u32(args, "from")?;
@@ -414,7 +469,7 @@ impl Server {
         }))
     }
 
-    fn restore_version(&self, args: &Value) -> std::result::Result<Value, String> {
+    fn restore_version(&self, args: &Value) -> ToolResult {
         let assets = self.scan();
         let asset = resolve_asset(&assets, args)?;
         let version = required_u32(args, "version")?;
@@ -437,7 +492,7 @@ impl Server {
         }))
     }
 
-    fn export_asset(&self, args: &Value) -> std::result::Result<Value, String> {
+    fn export_asset(&self, args: &Value) -> ToolResult {
         let assets = self.scan();
         let asset = resolve_asset(&assets, args)?;
         let dest = required_str(args, "dest")?;
@@ -461,7 +516,7 @@ impl Server {
         }))
     }
 
-    fn import_asset(&self, args: &Value) -> std::result::Result<Value, String> {
+    fn import_asset(&self, args: &Value) -> ToolResult {
         let path = required_str(args, "path")?;
         let kind = optional_kind(args)?.unwrap_or(Kind::Skill);
         let source = self.choose_source(kind, optional_str(args, "dest")?)?;
@@ -485,12 +540,14 @@ impl Server {
         )
         .map_err(|error| format!("{error:#}"))?;
         if report.failed > 0 {
-            return Err(serde_json::to_string(&report).map_err(|error| error.to_string())?);
+            let text = serde_json::to_string(&report)
+                .map_err(|error| ToolError::Failed(error.to_string()))?;
+            return Err(ToolError::Failed(text));
         }
-        serde_json::to_value(report).map_err(|error| error.to_string())
+        serde_json::to_value(report).map_err(|error| ToolError::Failed(error.to_string()))
     }
 
-    fn test_asset(&self, args: &Value) -> std::result::Result<Value, String> {
+    fn test_asset(&self, args: &Value) -> ToolResult {
         let assets = self.scan();
         let asset = resolve_asset(&assets, args)?;
         let model = optional_str(args, "model")?
@@ -564,12 +621,12 @@ impl Server {
                     error: Some(format!("{error:#}")),
                 };
                 let _ = runs::record(&data_root("runs"), asset, record);
-                Err(format!("{error:#}"))
+                Err(ToolError::Failed(format!("{error:#}")))
             }
         }
     }
 
-    fn list_test_runs(&self, args: &Value) -> std::result::Result<Value, String> {
+    fn list_test_runs(&self, args: &Value) -> ToolResult {
         let assets = self.scan();
         let asset = resolve_asset(&assets, args)?;
         let runs = runs::list(&data_root("runs"), asset).map_err(|error| format!("{error:#}"))?;
@@ -579,7 +636,7 @@ impl Server {
         }))
     }
 
-    fn list_sources(&self) -> std::result::Result<Value, String> {
+    fn list_sources(&self) -> ToolResult {
         let sources: Vec<Value> = self
             .cfg
             .sources
@@ -645,7 +702,7 @@ impl Server {
         &self,
         kind: Kind,
         dest: Option<String>,
-    ) -> std::result::Result<Source, String> {
+    ) -> std::result::Result<Source, ToolError> {
         if let Some(dest) = dest {
             let target = canonical(&config::expand_path(&dest));
             return self
@@ -655,17 +712,17 @@ impl Server {
                 .find(|source| source.kind == kind && canonical(&source.resolved()) == target)
                 .cloned()
                 .ok_or_else(|| {
-                    format!(
+                    ToolError::invalid(format!(
                         "`{dest}` is not a configured {} source; call list_sources",
                         kind.as_str()
-                    )
+                    ))
                 });
         }
         self.cfg.install_source(kind).cloned().ok_or_else(|| {
-            format!(
+            ToolError::invalid(format!(
                 "no configured {} source; add one with `arsenal sources add` or pass dest",
                 kind.plural()
-            )
+            ))
         })
     }
 }
@@ -1162,83 +1219,109 @@ fn tools() -> Vec<Value> {
     ]
 }
 
-fn optional_kind(args: &Value) -> std::result::Result<Option<Kind>, String> {
+fn optional_kind(args: &Value) -> std::result::Result<Option<Kind>, ToolError> {
     match args.get("kind") {
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(value)) => Kind::parse_loose(value).map(Some).ok_or_else(|| {
-            format!("unknown kind `{value}` (skill, agent, command, rule, snippet)")
+            ToolError::invalid(format!(
+                "unknown kind `{value}` (skill, agent, command, rule, snippet)"
+            ))
         }),
-        Some(_) => Err("`kind` must be a string".into()),
+        Some(_) => Err(ToolError::invalid("`kind` must be a string")),
     }
 }
 
-fn required_kind(args: &Value) -> std::result::Result<Kind, String> {
-    optional_kind(args)?.ok_or_else(|| "`kind` is required".into())
+fn required_kind(args: &Value) -> std::result::Result<Kind, ToolError> {
+    optional_kind(args)?.ok_or_else(|| ToolError::invalid("`kind` is required"))
 }
 
-fn optional_str(args: &Value, key: &str) -> std::result::Result<Option<String>, String> {
+fn optional_str(args: &Value, key: &str) -> std::result::Result<Option<String>, ToolError> {
     match args.get(key) {
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(value)) if value.trim().is_empty() => Ok(None),
         Some(Value::String(value)) => Ok(Some(value.clone())),
-        Some(_) => Err(format!("`{key}` must be a string")),
+        Some(_) => Err(ToolError::invalid(format!("`{key}` must be a string"))),
     }
 }
 
-fn required_str(args: &Value, key: &str) -> std::result::Result<String, String> {
-    optional_str(args, key)?.ok_or_else(|| format!("`{key}` is required"))
+fn required_str(args: &Value, key: &str) -> std::result::Result<String, ToolError> {
+    optional_str(args, key)?.ok_or_else(|| ToolError::invalid(format!("`{key}` is required")))
 }
 
-fn required_text(args: &Value, key: &str) -> std::result::Result<String, String> {
+fn required_text(args: &Value, key: &str) -> std::result::Result<String, ToolError> {
     args.get(key)
         .and_then(Value::as_str)
         .map(str::to_string)
-        .ok_or_else(|| format!("`{key}` is required and must be a string"))
+        .ok_or_else(|| ToolError::invalid(format!("`{key}` is required and must be a string")))
 }
 
-fn optional_bool(args: &Value, key: &str) -> std::result::Result<Option<bool>, String> {
+fn optional_bool(args: &Value, key: &str) -> std::result::Result<Option<bool>, ToolError> {
     match args.get(key) {
         None | Some(Value::Null) => Ok(None),
         Some(Value::Bool(value)) => Ok(Some(*value)),
-        Some(_) => Err(format!("`{key}` must be a boolean")),
+        Some(_) => Err(ToolError::invalid(format!("`{key}` must be a boolean"))),
     }
 }
 
-fn optional_usize(args: &Value, key: &str) -> std::result::Result<Option<usize>, String> {
+fn optional_usize(args: &Value, key: &str) -> std::result::Result<Option<usize>, ToolError> {
     match args.get(key) {
         None | Some(Value::Null) => Ok(None),
         Some(value) => value
             .as_u64()
             .map(|value| Some(value as usize))
-            .ok_or_else(|| format!("`{key}` must be a non-negative integer")),
+            .ok_or_else(|| ToolError::invalid(format!("`{key}` must be a non-negative integer"))),
     }
 }
 
-fn optional_u32(args: &Value, key: &str) -> std::result::Result<Option<u32>, String> {
+fn optional_u32(args: &Value, key: &str) -> std::result::Result<Option<u32>, ToolError> {
     match args.get(key) {
         None | Some(Value::Null) => Ok(None),
         Some(value) => value
             .as_u64()
             .and_then(|value| u32::try_from(value).ok())
             .map(Some)
-            .ok_or_else(|| format!("`{key}` must be a positive integer")),
+            .ok_or_else(|| ToolError::invalid(format!("`{key}` must be a positive integer"))),
     }
 }
 
-fn required_u32(args: &Value, key: &str) -> std::result::Result<u32, String> {
-    optional_u32(args, key)?.ok_or_else(|| format!("`{key}` is required"))
+fn required_u32(args: &Value, key: &str) -> std::result::Result<u32, ToolError> {
+    optional_u32(args, key)?.ok_or_else(|| ToolError::invalid(format!("`{key}` is required")))
 }
 
 fn data_root(name: &str) -> PathBuf {
     config::data_dir().join(name)
 }
 
-fn resolve_asset<'a>(assets: &'a [Asset], args: &Value) -> std::result::Result<&'a Asset, String> {
+fn lock_asset(path: &Path) -> std::result::Result<std::fs::File, String> {
+    let directory = data_root("locks");
+    fs::create_dir_all(&directory)
+        .map_err(|error| format!("creating {}: {error}", directory.display()))?;
+    let name = format!(
+        "{:016x}",
+        asset::fingerprint_bytes(path.to_string_lossy().as_bytes())
+    );
+    let lock_path = directory.join(format!("{name}.lock"));
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .map_err(|error| format!("opening {}: {error}", lock_path.display()))?;
+    fs2::FileExt::lock_exclusive(&file)
+        .map_err(|error| format!("locking {}: {error}", lock_path.display()))?;
+    Ok(file)
+}
+
+fn resolve_asset<'a>(
+    assets: &'a [Asset],
+    args: &Value,
+) -> std::result::Result<&'a Asset, ToolError> {
     let kind = optional_kind(args)?;
     let name = optional_str(args, "name")?;
     let path = optional_str(args, "path")?;
     if name.is_none() && path.is_none() {
-        return Err("provide `path` or `name`".into());
+        return Err(ToolError::invalid("provide `path` or `name`"));
     }
     let target = path
         .as_deref()
@@ -1273,7 +1356,7 @@ fn resolve_asset<'a>(assets: &'a [Asset], args: &Value) -> std::result::Result<&
         .collect();
 
     match matches.as_slice() {
-        [] => Err("no asset matches; call list_assets".into()),
+        [] => Err(ToolError::invalid("no asset matches; call list_assets")),
         [asset] => Ok(asset),
         many => {
             let listing = many
@@ -1288,9 +1371,9 @@ fn resolve_asset<'a>(assets: &'a [Asset], args: &Value) -> std::result::Result<&
                 })
                 .collect::<Vec<_>>()
                 .join("\n");
-            Err(format!(
+            Err(ToolError::invalid(format!(
                 "multiple assets match; narrow with kind, name, or path:\n{listing}"
-            ))
+            )))
         }
     }
 }
@@ -1463,6 +1546,42 @@ mod tests {
     }
 
     #[test]
+    fn classifies_invalid_tools_and_arguments_as_protocol_errors() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut server = server(directory.path());
+
+        let unknown = server
+            .handle(&json!({
+                "jsonrpc": "2.0",
+                "id": 20,
+                "method": "tools/call",
+                "params": { "name": "no_such_tool", "arguments": {} }
+            }))
+            .unwrap();
+        assert_eq!(unknown["error"]["code"], -32602);
+
+        let invalid = server
+            .handle(&json!({
+                "jsonrpc": "2.0",
+                "id": 21,
+                "method": "tools/call",
+                "params": {
+                    "name": "list_assets",
+                    "arguments": { "limit": "many" }
+                }
+            }))
+            .unwrap();
+        assert_eq!(invalid["error"]["code"], -32602);
+
+        let batch = server.handle(&json!([])).unwrap();
+        assert_eq!(batch["error"]["code"], -32600);
+
+        let methodless = server.handle(&json!({})).unwrap();
+        assert_eq!(methodless["error"]["code"], -32600);
+        assert_eq!(methodless["id"], Value::Null);
+    }
+
+    #[test]
     fn rejects_paths_outside_configured_sources() {
         let directory = tempfile::tempdir().unwrap();
         let outside = directory.path().join("outside.md");
@@ -1480,7 +1599,13 @@ mod tests {
                 }
             }))
             .unwrap();
-        assert_eq!(response["result"]["isError"], true);
+        assert_eq!(response["error"]["code"], -32602);
+        assert!(
+            response["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("no asset matches")
+        );
         assert_eq!(
             fs::read_to_string(&outside).unwrap(),
             "---\nname: outside\n---\n"

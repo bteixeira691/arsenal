@@ -264,7 +264,7 @@ impl Asset {
         let modified = metadata.as_ref().and_then(|m| m.modified().ok());
         let size = metadata.as_ref().map(|m| m.len());
         let tags = frontmatter.tags();
-        let fingerprint = fingerprint(&bytes);
+        let fingerprint = fingerprint_bytes(&bytes);
 
         Ok(Asset {
             path: path.to_path_buf(),
@@ -303,7 +303,7 @@ impl Asset {
     }
 }
 
-fn fingerprint(bytes: &[u8]) -> u64 {
+pub fn fingerprint_bytes(bytes: &[u8]) -> u64 {
     // FNV-1a: stable across builds and platforms.
     let mut hash = 0xcbf2_9ce4_8422_2325u64;
     for byte in bytes {

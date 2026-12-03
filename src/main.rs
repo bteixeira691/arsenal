@@ -815,6 +815,7 @@ fn diff_command(
 
 fn restore_command(cfg: &Config, query: &str, kind: Option<Kind>, version: u32) -> Result<()> {
     let asset = resolve_asset(cfg, query, kind)?;
+    let existed = asset.path.exists();
     let snapshot = history::restore(
         &history_root(),
         &asset.path,
@@ -830,7 +831,11 @@ fn restore_command(cfg: &Config, query: &str, kind: Option<Kind>, version: u32) 
         snapshot.version,
         snapshot.files.len()
     );
-    println!("previous state was moved to {}", trash_root().display());
+    if existed {
+        println!("previous state was moved to {}", trash_root().display());
+    } else {
+        println!("recreated from snapshot; there was no previous working state");
+    }
     Ok(())
 }
 

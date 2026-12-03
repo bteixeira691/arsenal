@@ -1228,6 +1228,13 @@ fn status_bar(f: &mut Frame, area: Rect, app: &App, theme: &ResolvedTheme) {
         }
     }
 
+    if let Some(job) = &app.background {
+        spans.push(Span::styled(
+            format!("  ⟳ {} {:.1}s", job.label, job.elapsed().as_secs_f32()),
+            Style::new().fg(theme.accent).add_modifier(Modifier::BOLD),
+        ));
+    }
+
     f.render_widget(Paragraph::new(Line::from(spans)), left_area);
     f.render_widget(
         Paragraph::new(Line::from(Span::styled(
