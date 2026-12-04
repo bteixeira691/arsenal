@@ -35,6 +35,10 @@ const HELP_GROUPS: &[(&str, &[Action])] = &[
         &[
             Action::Create,
             Action::Install,
+            Action::Lint,
+            Action::History,
+            Action::Export,
+            Action::Import,
             Action::AddSource,
             Action::Edit,
             Action::EditInline,
@@ -142,6 +146,9 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         Mode::Keymap => keymap_modal(f, area, app, &theme),
         Mode::Confirm => confirm_modal(f, area, app, &theme),
         Mode::Help => help_modal(f, area, app, &theme),
+        Mode::Lint => lint_modal(f, area, app, &theme),
+        Mode::History => history_modal(f, area, app, &theme),
+        Mode::Import => import_modal(f, area, app, &theme),
         _ => {}
     }
     if app.mode == Mode::Edit && app.discard_prompt {
@@ -919,6 +926,26 @@ fn preview(f: &mut Frame, area: Rect, app: &mut App, theme: &ResolvedTheme) {
         lines.push(Line::from(tag_spans));
     }
 
+    if let Some(report) = &app.current_lint
+        && !report.diagnostics.is_empty()
+    {
+        lines.push(Line::from(""));
+        lines.push(Line::from(vec![
+            Span::styled("lint  ", Style::new().fg(theme.border)),
+            Span::styled(
+                format!("{} error(s), {} warning(s)", report.errors, report.warnings),
+                Style::new()
+                    .fg(if report.errors > 0 {
+                        theme.error
+                    } else {
+                        theme.warning
+                    })
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled("  (L to inspect)", Style::new().fg(theme.muted)),
+        ]));
+    }
+
     let mut metadata: Vec<(&String, &String)> = asset
         .fields
         .iter()
@@ -1135,6 +1162,24 @@ fn status_bar(f: &mut Frame, area: Rect, app: &App, theme: &ResolvedTheme) {
                 Style::new().fg(theme.muted),
             ));
         }
+        Mode::Lint => {
+            spans.push(Span::styled(
+                " j/k scroll · esc close",
+                Style::new().fg(theme.muted),
+            ));
+        }
+        Mode::History => {
+            spans.push(Span::styled(
+                " j/k select · r restore · esc close",
+                Style::new().fg(theme.muted),
+            ));
+        }
+        Mode::Import => {
+            spans.push(Span::styled(
+                " tab next · ←/→ change · enter import · esc cancel",
+                Style::new().fg(theme.muted),
+            ));
+        }
         Mode::Help => {
             spans.push(Span::styled(
                 " j/k scroll · esc close",
@@ -1181,6 +1226,13 @@ fn status_bar(f: &mut Frame, area: Rect, app: &App, theme: &ResolvedTheme) {
                 }
             }
         }
+    }
+
+    if let Some(job) = &app.background {
+        spans.push(Span::styled(
+            format!("  ⟳ {} {:.1}s", job.label, job.elapsed().as_secs_f32()),
+            Style::new().fg(theme.accent).add_modifier(Modifier::BOLD),
+        ));
     }
 
     f.render_widget(Paragraph::new(Line::from(spans)), left_area);
@@ -1910,6 +1962,225 @@ fn help_modal(f: &mut Frame, area: Rect, app: &mut App, theme: &ResolvedTheme) {
             .wrap(Wrap { trim: false }),
         inner,
     );
+}
+
+fn lint_modal(f: &mut Frame, area: Rect, app: &App, theme: &ResolvedTheme) {
+    let Some(view) = &app.lint_view else {
+        return;
+    };
+    let width = (area.width.saturating_sub(4)).min(96);
+    let height = (view.diagnostics.len() as u16 + 5).min(area.height.saturating_sub(2));
+    let rect = centered(area, width, height);
+    f.render_widget(Clear, rect);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::new().fg(theme.accent))
+        .title(Span::styled(
+            format!(" Lint · {} ", view.label),
+            Style::new().fg(theme.accent).add_modifier(Modifier::BOLD),
+        ));
+    let inner = block.inner(rect);
+    f.render_widget(block, rect);
+
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    for diagnostic in &view.diagnostics {
+        let (label, color) = match diagnostic.severity {
+            crate::lint::Severity::Error => ("error  ", theme.error),
+            crate::lint::Severity::Warning => ("warning", theme.warning),
+        };
+        lines.push(Line::from(vec![
+            Span::styled(label, Style::new().fg(color).add_modifier(Modifier::BOLD)),
+            Span::styled(
+                format!("  {:<16}", diagnostic.field),
+                Style::new().fg(theme.muted),
+            ),
+            Span::raw(diagnostic.message.clone()),
+        ]));
+    }
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        "j/k scroll · esc close",
+        Style::new().fg(theme.muted),
+    )));
+    let paragraph = Paragraph::new(Text::from(lines))
+        .wrap(Wrap { trim: false })
+        .scroll((view.scroll, 0));
+    f.render_widget(paragraph, inner);
+}
+
+fn history_modal(f: &mut Frame, area: Rect, app: &App, theme: &ResolvedTheme) {
+    let Some(view) = &app.history_view else {
+        return;
+    };
+    let width = (area.width.saturating_sub(4)).min(100);
+    let height = (view.entries.len() as u16 + 6).min(area.height.saturating_sub(2));
+    let rect = centered(area, width, height);
+    f.render_widget(Clear, rect);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::new().fg(theme.accent))
+        .title(Span::styled(
+            format!(" History · {} ", view.label),
+            Style::new().fg(theme.accent).add_modifier(Modifier::BOLD),
+        ));
+    let inner = block.inner(rect);
+    f.render_widget(block, rect);
+
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    for (index, entry) in view.entries.iter().enumerate() {
+        let selected = index == view.selected;
+        let marker = if selected { "› " } else { "  " };
+        let style = if selected {
+            Style::new().fg(theme.accent).add_modifier(Modifier::BOLD)
+        } else {
+            Style::new().fg(Color::Reset)
+        };
+        lines.push(Line::from(vec![
+            Span::styled(marker.to_string(), style),
+            Span::styled(format!("v{:<4} ", entry.version), style),
+            Span::styled(
+                format!("{:<12} ", crate::history::format_at(entry.at)),
+                Style::new().fg(theme.muted),
+            ),
+            Span::styled(
+                format!("{:<24} ", entry.summary),
+                Style::new().fg(theme.muted),
+            ),
+            Span::styled(
+                format!("{} file(s)", entry.files.len()),
+                Style::new().fg(theme.border),
+            ),
+        ]));
+    }
+    lines.push(Line::from(""));
+    if view.confirm_restore {
+        lines.push(Line::from(Span::styled(
+            "Restore this version? y confirms · n cancels",
+            Style::new().fg(theme.warning).add_modifier(Modifier::BOLD),
+        )));
+    } else {
+        lines.push(Line::from(Span::styled(
+            "j/k select · r restore · esc close",
+            Style::new().fg(theme.muted),
+        )));
+    }
+    f.render_widget(
+        Paragraph::new(Text::from(lines)).wrap(Wrap { trim: false }),
+        inner,
+    );
+}
+
+fn import_modal(f: &mut Frame, area: Rect, app: &App, theme: &ResolvedTheme) {
+    let Some(form) = &app.import_form else {
+        return;
+    };
+    let width = (area.width.saturating_sub(4)).min(84);
+    let height = 12.min(area.height.saturating_sub(2));
+    let rect = centered(area, width, height);
+    f.render_widget(Clear, rect);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::new().fg(theme.accent))
+        .title(Span::styled(
+            " Import ",
+            Style::new().fg(theme.accent).add_modifier(Modifier::BOLD),
+        ));
+    let inner = block.inner(rect);
+    f.render_widget(block, rect);
+
+    let label = Style::new().fg(theme.muted);
+    let field_width = inner.width.saturating_sub(12) as usize;
+    let mut lines: Vec<Line<'static>> = Vec::new();
+
+    let mut path_spans = vec![Span::styled(format!("{:<10}", "path"), label)];
+    if form.focus == crate::app::ImportField::Path {
+        path_spans.extend(input_spans_clipped(&form.path, theme, field_width));
+    } else if form.path.value.is_empty() {
+        path_spans.push(Span::styled(
+            "~/skills or ./bundle.zip",
+            Style::new().fg(theme.border),
+        ));
+    } else {
+        path_spans.push(Span::styled(
+            truncate_width(&form.path.value, field_width),
+            Style::new().fg(Color::Reset),
+        ));
+    }
+    lines.push(Line::from(path_spans));
+
+    let mut kind_spans = vec![Span::styled(format!("{:<10}", "kind"), label)];
+    let kind_style = if form.focus == crate::app::ImportField::Kind {
+        Style::new().fg(theme.accent).add_modifier(Modifier::BOLD)
+    } else {
+        Style::new().fg(Color::Reset)
+    };
+    kind_spans.push(Span::styled(
+        if form.focus == crate::app::ImportField::Kind {
+            format!("‹ {} ›", form.kind.as_str())
+        } else {
+            form.kind.as_str().to_string()
+        },
+        kind_style,
+    ));
+    lines.push(Line::from(kind_spans));
+
+    let mut source_spans = vec![Span::styled(format!("{:<10}", "source"), label)];
+    let source_text = form
+        .source(&app.cfg)
+        .map(|source| source.display())
+        .unwrap_or_else(|| "no destination".into());
+    source_spans.push(Span::styled(
+        if form.focus == crate::app::ImportField::Source {
+            format!("‹ {source_text} ›")
+        } else {
+            source_text
+        },
+        if form.focus == crate::app::ImportField::Source {
+            Style::new().fg(theme.accent).add_modifier(Modifier::BOLD)
+        } else {
+            Style::new().fg(Color::Reset)
+        },
+    ));
+    lines.push(Line::from(source_spans));
+
+    let conflict = match form.conflict {
+        crate::transfer::Conflict::Skip => "skip",
+        crate::transfer::Conflict::Overwrite => "overwrite",
+        crate::transfer::Conflict::Rename => "rename",
+    };
+    lines.push(Line::from(vec![
+        Span::styled(format!("{:<10}", "conflict"), label),
+        Span::styled(
+            if form.focus == crate::app::ImportField::Conflict {
+                format!("‹ {conflict} ›")
+            } else {
+                conflict.to_string()
+            },
+            if form.focus == crate::app::ImportField::Conflict {
+                Style::new().fg(theme.accent).add_modifier(Modifier::BOLD)
+            } else {
+                Style::new().fg(Color::Reset)
+            },
+        ),
+    ]));
+
+    lines.push(Line::from(""));
+    let message = form
+        .error
+        .clone()
+        .unwrap_or_else(|| "enter imports · tab moves · esc cancels".into());
+    lines.push(Line::from(Span::styled(
+        message,
+        Style::new().fg(if form.error.is_some() {
+            theme.error
+        } else {
+            theme.muted
+        }),
+    )));
+    f.render_widget(Paragraph::new(Text::from(lines)), inner);
 }
 
 fn centered(area: Rect, width: u16, height: u16) -> Rect {

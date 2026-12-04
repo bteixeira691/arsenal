@@ -2,7 +2,6 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
@@ -14,9 +13,12 @@ use ratatui_textarea::TextArea;
 
 use crate::asset::{self, Asset, CreateError, Kind};
 use crate::config::{self, Config, Level, Source};
+use crate::history;
 use crate::install;
 use crate::keys::{Action, Chord, Keymap, Resolution};
+use crate::lint;
 use crate::search::{self, SortMode};
+use crate::transfer;
 
 const STATUS_TTL: Duration = Duration::from_secs(8);
 
@@ -46,6 +48,9 @@ pub enum Mode {
     Keymap,
     Confirm,
     Help,
+    Lint,
+    History,
+    Import,
 }
 
 impl Mode {
@@ -62,6 +67,9 @@ impl Mode {
             Mode::Keymap => "KEYS",
             Mode::Confirm => "CONFIRM",
             Mode::Help => "HELP",
+            Mode::Lint => "LINT",
+            Mode::History => "HISTORY",
+            Mode::Import => "IMPORT",
         }
     }
 }
@@ -143,26 +151,6 @@ fn paths_equal(a: &Path, b: &Path) -> bool {
         (Ok(left), Ok(right)) => left == right,
         _ => false,
     }
-}
-
-fn write_atomic(path: &Path, contents: &str) -> std::io::Result<()> {
-    let parent = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let mut temp = tempfile::NamedTempFile::new_in(parent)?;
-    temp.write_all(contents.as_bytes())?;
-    temp.flush()?;
-    temp.as_file().sync_all()?;
-    if let Ok(metadata) = fs::metadata(path) {
-        temp.as_file().set_permissions(metadata.permissions())?;
-    }
-    #[cfg(windows)]
-    if path.exists() {
-        fs::remove_file(path)?;
-    }
-    temp.persist(path).map_err(|error| error.error)?;
-    Ok(())
 }
 
 fn char_to_byte(text: &str, char_index: usize) -> usize {
@@ -453,6 +441,106 @@ impl SourceForm {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ImportField {
+    Path,
+    Kind,
+    Source,
+    Conflict,
+    Submit,
+}
+
+impl ImportField {
+    fn next(self) -> Self {
+        match self {
+            ImportField::Path => ImportField::Kind,
+            ImportField::Kind => ImportField::Source,
+            ImportField::Source => ImportField::Conflict,
+            ImportField::Conflict => ImportField::Submit,
+            ImportField::Submit => ImportField::Path,
+        }
+    }
+
+    fn prev(self) -> Self {
+        match self {
+            ImportField::Path => ImportField::Submit,
+            ImportField::Kind => ImportField::Path,
+            ImportField::Source => ImportField::Kind,
+            ImportField::Conflict => ImportField::Source,
+            ImportField::Submit => ImportField::Conflict,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct ImportForm {
+    pub path: TextInput,
+    pub kind: Kind,
+    pub picker: SourcePicker,
+    pub conflict: transfer::Conflict,
+    pub focus: ImportField,
+    pub error: Option<String>,
+}
+
+impl ImportForm {
+    pub fn new(cfg: &Config, kind: Kind) -> Self {
+        let mut form = ImportForm {
+            path: TextInput::default(),
+            kind,
+            picker: SourcePicker::default(),
+            conflict: transfer::Conflict::Skip,
+            focus: ImportField::Path,
+            error: None,
+        };
+        form.picker.rebuild(cfg, kind, None);
+        form
+    }
+
+    pub fn source<'a>(&self, cfg: &'a Config) -> Option<&'a Source> {
+        self.picker.source(cfg)
+    }
+
+    fn cycle(&mut self, cfg: &Config, delta: i32) {
+        match self.focus {
+            ImportField::Kind => {
+                let preferred = self.source(cfg).map(|source| source.path.clone());
+                let next = (self.kind.index() as i32 + delta).rem_euclid(Kind::ALL.len() as i32);
+                self.kind = Kind::ALL[next as usize];
+                self.picker.rebuild(cfg, self.kind, preferred.as_deref());
+            }
+            ImportField::Source => self.picker.cycle(delta),
+            ImportField::Conflict => {
+                self.conflict = match (self.conflict, delta < 0) {
+                    (transfer::Conflict::Skip, true) => transfer::Conflict::Rename,
+                    (transfer::Conflict::Skip, false) => transfer::Conflict::Overwrite,
+                    (transfer::Conflict::Overwrite, true) => transfer::Conflict::Skip,
+                    (transfer::Conflict::Overwrite, false) => transfer::Conflict::Rename,
+                    (transfer::Conflict::Rename, true) => transfer::Conflict::Overwrite,
+                    (transfer::Conflict::Rename, false) => transfer::Conflict::Skip,
+                };
+            }
+            _ => {}
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct LintState {
+    pub label: String,
+    pub diagnostics: Vec<lint::Diagnostic>,
+    pub scroll: u16,
+}
+
+#[derive(Clone, Debug)]
+pub struct HistoryState {
+    pub label: String,
+    pub path: PathBuf,
+    pub bundle: bool,
+    pub entries: Vec<history::Snapshot>,
+    pub selected: usize,
+    pub confirm_restore: bool,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct KeymapEditor {
     pub selected: usize,
@@ -479,12 +567,42 @@ impl InstallJob {
     }
 }
 
+enum BackgroundResult {
+    Save {
+        path: PathBuf,
+        note: Option<String>,
+        result: Result<(), String>,
+    },
+    Export {
+        name: String,
+        result: Result<PathBuf, String>,
+    },
+    Import(Result<transfer::ImportReport, String>),
+    Restore {
+        label: String,
+        result: Result<history::Snapshot, String>,
+    },
+}
+
+pub struct BackgroundJob {
+    receiver: Receiver<BackgroundResult>,
+    pub label: String,
+    pub started: Instant,
+}
+
+impl BackgroundJob {
+    pub fn elapsed(&self) -> Duration {
+        self.started.elapsed()
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct DocumentEditor {
     pub path: PathBuf,
     pub label: String,
     pub textarea: TextArea<'static>,
     pub dirty: bool,
+    pub fingerprint: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -538,7 +656,13 @@ pub struct App {
     pub install: Option<InstallForm>,
     last_install: Option<InstallForm>,
     pub install_job: Option<InstallJob>,
+    pub background: Option<BackgroundJob>,
+    pub saving: bool,
     pub source_form: Option<SourceForm>,
+    pub import_form: Option<ImportForm>,
+    pub lint_view: Option<LintState>,
+    pub current_lint: Option<lint::Report>,
+    pub history_view: Option<HistoryState>,
     pub keymap_editor: Option<KeymapEditor>,
     pub editor: Option<DocumentEditor>,
     pub discard_prompt: bool,
@@ -600,7 +724,13 @@ impl App {
             install: None,
             last_install: None,
             install_job: None,
+            background: None,
+            saving: false,
             source_form: None,
+            import_form: None,
+            lint_view: None,
+            current_lint: None,
+            history_view: None,
             keymap_editor: None,
             editor: None,
             discard_prompt: false,
@@ -693,6 +823,7 @@ impl App {
 
     pub fn tick(&mut self) {
         self.poll_install();
+        self.poll_background();
         if let Some(status) = &self.status
             && status.at.elapsed() > STATUS_TTL
         {
@@ -741,6 +872,268 @@ impl App {
         }
         self.clamp_source_selection();
         self.ensure_visible();
+        self.refresh_lint();
+    }
+
+    fn refresh_lint(&mut self) {
+        let report = self
+            .current()
+            .map(|asset| lint::lint(asset, &self.cfg.lint));
+        self.current_lint = report;
+    }
+
+    fn open_lint(&mut self) {
+        let Some(asset) = self.current() else {
+            self.set_status("No asset selected", Level::Warning);
+            return;
+        };
+        let label = format!("{} {}", asset.kind.as_str(), asset.name);
+        let report = lint::lint(asset, &self.cfg.lint);
+        if report.diagnostics.is_empty() {
+            self.set_status(format!("No lint issues in {label}"), Level::Success);
+            return;
+        }
+        self.lint_view = Some(LintState {
+            label,
+            diagnostics: report.diagnostics,
+            scroll: 0,
+        });
+        self.mode = Mode::Lint;
+    }
+
+    fn open_history(&mut self) {
+        let Some(asset) = self.current() else {
+            self.set_status("No asset selected", Level::Warning);
+            return;
+        };
+        let path = asset.path.clone();
+        let bundle = asset.is_bundle();
+        let label = format!("{} {}", asset.kind.as_str(), asset.name);
+        match history::list(&self.data_dir.join("history"), &path, bundle) {
+            Ok(entries) if entries.is_empty() => {
+                self.set_status(format!("No history for {label}"), Level::Warning);
+            }
+            Ok(entries) => {
+                self.history_view = Some(HistoryState {
+                    label,
+                    path,
+                    bundle,
+                    entries,
+                    selected: 0,
+                    confirm_restore: false,
+                });
+                self.mode = Mode::History;
+            }
+            Err(error) => self.set_status(format!("History failed: {error:#}"), Level::Error),
+        }
+    }
+
+    fn export_current(&mut self) {
+        if self.busy() {
+            self.set_status("Another operation is still running", Level::Warning);
+            return;
+        }
+        let Some(asset) = self.current() else {
+            self.set_status("No asset selected", Level::Warning);
+            return;
+        };
+        let asset = asset.clone();
+        let destination = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let trash = self.data_dir.clone();
+        let display_name = asset.name.clone();
+        let send_name = display_name.clone();
+        let (sender, receiver) = mpsc::channel();
+        thread::spawn(move || {
+            let result =
+                transfer::export_asset(&asset, &destination, transfer::Format::Zip, false, &trash)
+                    .map_err(|error| format!("{error:#}"));
+            let _ = sender.send(BackgroundResult::Export {
+                name: send_name,
+                result,
+            });
+        });
+        self.background = Some(BackgroundJob {
+            receiver,
+            label: "exporting".into(),
+            started: Instant::now(),
+        });
+        self.set_status(format!("Exporting {display_name}"), Level::Info);
+    }
+
+    fn on_lint(&mut self, key: KeyEvent) {
+        let Some(view) = self.lint_view.as_mut() else {
+            self.mode = Mode::Normal;
+            return;
+        };
+        match key.code {
+            KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q') => {
+                self.lint_view = None;
+                self.mode = Mode::Normal;
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                view.scroll = view.scroll.saturating_add(1);
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                view.scroll = view.scroll.saturating_sub(1);
+            }
+            KeyCode::Char('g') => view.scroll = 0,
+            KeyCode::Char('G') => view.scroll = u16::MAX,
+            _ => {}
+        }
+    }
+
+    fn on_history(&mut self, key: KeyEvent) {
+        let Some(view) = self.history_view.as_mut() else {
+            self.mode = Mode::Normal;
+            return;
+        };
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') => {
+                self.history_view = None;
+                self.mode = Mode::Normal;
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                view.selected = (view.selected + 1).min(view.entries.len().saturating_sub(1));
+                view.confirm_restore = false;
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                view.selected = view.selected.saturating_sub(1);
+                view.confirm_restore = false;
+            }
+            KeyCode::Char('r') => view.confirm_restore = true,
+            KeyCode::Char('n') => view.confirm_restore = false,
+            KeyCode::Char('y') if view.confirm_restore => {
+                if self.busy() {
+                    self.set_status("Another operation is still running", Level::Warning);
+                    return;
+                }
+                let Some(view) = self.history_view.take() else {
+                    return;
+                };
+                let Some(entry) = view.entries.get(view.selected) else {
+                    return;
+                };
+                let version = entry.version;
+                let history_root = self.data_dir.join("history");
+                let history_cfg = self.cfg.history.clone();
+                let trash = self.data_dir.clone();
+                let path = view.path.clone();
+                let bundle = view.bundle;
+                let label = view.label.clone();
+                let worker_label = label.clone();
+                let (sender, receiver) = mpsc::channel();
+                thread::spawn(move || {
+                    let result = history::restore(
+                        &history_root,
+                        &path,
+                        bundle,
+                        version,
+                        &history_cfg,
+                        &trash,
+                    )
+                    .map_err(|error| format!("{error:#}"));
+                    let _ = sender.send(BackgroundResult::Restore {
+                        label: worker_label,
+                        result,
+                    });
+                });
+                self.mode = Mode::Normal;
+                self.background = Some(BackgroundJob {
+                    receiver,
+                    label: "restoring".into(),
+                    started: Instant::now(),
+                });
+                self.set_status(format!("Restoring {label} to v{version}"), Level::Info);
+            }
+            _ => {}
+        }
+    }
+
+    fn on_import(&mut self, key: KeyEvent) {
+        let Some(mut form) = self.import_form.take() else {
+            self.mode = Mode::Normal;
+            return;
+        };
+        match key.code {
+            KeyCode::Esc => {
+                self.mode = Mode::Normal;
+                return;
+            }
+            KeyCode::Enter => {
+                self.import_form = Some(form);
+                self.submit_import();
+                return;
+            }
+            KeyCode::Tab => form.focus = form.focus.next(),
+            KeyCode::BackTab => form.focus = form.focus.prev(),
+            KeyCode::Left | KeyCode::Up if form.focus != ImportField::Path => {
+                form.cycle(&self.cfg, -1);
+            }
+            KeyCode::Right | KeyCode::Down if form.focus != ImportField::Path => {
+                form.cycle(&self.cfg, 1);
+            }
+            _ => {
+                if form.focus == ImportField::Path {
+                    edit_input(&mut form.path, &key);
+                }
+            }
+        }
+        self.import_form = Some(form);
+    }
+
+    fn submit_import(&mut self) {
+        let Some(mut form) = self.import_form.take() else {
+            self.mode = Mode::Normal;
+            return;
+        };
+        let input = form.path.value.trim().to_string();
+        if input.is_empty() {
+            form.error = Some("path is required".into());
+            self.import_form = Some(form);
+            return;
+        }
+        let Some(source) = form.source(&self.cfg).cloned() else {
+            form.error = Some("choose a destination".into());
+            self.import_form = Some(form);
+            return;
+        };
+        if self.busy() {
+            form.error = Some("another operation is still running".into());
+            self.import_form = Some(form);
+            return;
+        }
+        let kind = form.kind;
+        let conflict = form.conflict;
+        let source_path = config::expand_path(&input);
+        let display_path = source_path.display().to_string();
+        let lint_cfg = self.cfg.lint.clone();
+        let history_cfg = self.cfg.history.clone();
+        let history_root = self.data_dir.join("history");
+        let trash = self.data_dir.clone();
+        let (sender, receiver) = mpsc::channel();
+        thread::spawn(move || {
+            let result = transfer::import_path(
+                &source_path,
+                kind,
+                &source,
+                conflict,
+                false,
+                false,
+                &lint_cfg,
+                &history_cfg,
+                &history_root,
+                &trash,
+            )
+            .map_err(|error| format!("{error:#}"));
+            let _ = sender.send(BackgroundResult::Import(result));
+        });
+        self.mode = Mode::Normal;
+        self.background = Some(BackgroundJob {
+            receiver,
+            label: "importing".into(),
+            started: Instant::now(),
+        });
+        self.set_status(format!("Importing {display_path}"), Level::Info);
     }
 
     pub fn source_rows(&self) -> Vec<SourceRow> {
@@ -842,6 +1235,7 @@ impl App {
             self.selected = position;
             self.preview_scroll = 0;
             self.ensure_visible();
+            self.refresh_lint();
         }
     }
 
@@ -882,6 +1276,7 @@ impl App {
             self.selected = next as usize;
             self.preview_scroll = 0;
             self.ensure_visible();
+            self.refresh_lint();
         }
     }
 
@@ -965,6 +1360,9 @@ impl App {
             Mode::Keymap => self.on_keymap(key),
             Mode::Confirm => self.on_confirm(key),
             Mode::Help => self.on_help(key),
+            Mode::Lint => self.on_lint(key),
+            Mode::History => self.on_history(key),
+            Mode::Import => self.on_import(key),
         }
     }
 
@@ -1000,7 +1398,8 @@ impl App {
                 self.install = Some(form);
             }
             Mode::Edit => {
-                if let Some(editor) = self.editor.as_mut()
+                if !self.saving
+                    && let Some(editor) = self.editor.as_mut()
                     && editor.textarea.insert_str(&clean)
                 {
                     editor.dirty = true;
@@ -1009,6 +1408,13 @@ impl App {
             Mode::Source => {
                 if let Some(form) = self.source_form.as_mut()
                     && form.focus == SourceField::Path
+                {
+                    form.path.insert_str(&clean);
+                }
+            }
+            Mode::Import => {
+                if let Some(form) = self.import_form.as_mut()
+                    && form.focus == ImportField::Path
                 {
                     form.path.insert_str(&clean);
                 }
@@ -1294,6 +1700,96 @@ impl App {
         }
     }
 
+    fn poll_background(&mut self) {
+        let result = self
+            .background
+            .as_ref()
+            .and_then(|job| job.receiver.try_recv().ok());
+        if let Some(result) = result {
+            self.handle_background(result);
+        }
+    }
+
+    fn handle_background(&mut self, result: BackgroundResult) {
+        self.background = None;
+        match result {
+            BackgroundResult::Save { path, note, result } => {
+                self.saving = false;
+                match result {
+                    Ok(()) => {
+                        if let Some(editor) = self.editor.as_mut()
+                            && editor.path == path
+                        {
+                            editor.dirty = false;
+                            if let Ok(bytes) = fs::read(&path) {
+                                editor.fingerprint = asset::fingerprint_bytes(&bytes);
+                            }
+                        }
+                        self.reload(true);
+                        let suffix = note.map(|note| format!(" ({note})")).unwrap_or_default();
+                        self.set_status(
+                            format!("Saved {}{suffix}", path.display()),
+                            Level::Success,
+                        );
+                    }
+                    Err(error) => self.set_status(format!("Save failed: {error}"), Level::Error),
+                }
+            }
+            BackgroundResult::Export { name, result } => match result {
+                Ok(path) => self.set_status(
+                    format!("Exported {name} -> {}", path.display()),
+                    Level::Success,
+                ),
+                Err(error) => self.set_status(format!("Export failed: {error}"), Level::Error),
+            },
+            BackgroundResult::Import(result) => match result {
+                Ok(report) => {
+                    self.reload(false);
+                    let imported = report
+                        .imported
+                        .iter()
+                        .filter(|item| {
+                            matches!(item.action.as_str(), "imported" | "renamed" | "overwritten")
+                        })
+                        .count();
+                    let level = if report.failed > 0 {
+                        Level::Error
+                    } else if imported == 0 {
+                        Level::Warning
+                    } else {
+                        Level::Success
+                    };
+                    self.set_status(
+                        format!(
+                            "Import: {imported} imported, {} skipped, {} failed",
+                            report.skipped, report.failed
+                        ),
+                        level,
+                    );
+                }
+                Err(error) => self.set_status(format!("Import failed: {error}"), Level::Error),
+            },
+            BackgroundResult::Restore { label, result } => match result {
+                Ok(snapshot) => {
+                    self.reload(true);
+                    self.set_status(
+                        format!(
+                            "Restored {label} to v{} ({} file(s))",
+                            snapshot.version,
+                            snapshot.files.len()
+                        ),
+                        Level::Success,
+                    );
+                }
+                Err(error) => self.set_status(format!("Restore failed: {error}"), Level::Error),
+            },
+        }
+    }
+
+    fn busy(&self) -> bool {
+        self.background.is_some() || self.install_job.is_some()
+    }
+
     pub fn after_install(&mut self, outcome: Result<install::Installed, String>) {
         match outcome {
             Ok(done) => {
@@ -1325,6 +1821,9 @@ impl App {
     }
 
     fn on_edit(&mut self, key: KeyEvent) {
+        if self.saving {
+            return;
+        }
         if self.discard_prompt {
             match key.code {
                 KeyCode::Char('y') | KeyCode::Char('Y') => self.close_editor(),
@@ -1372,6 +1871,7 @@ impl App {
         let label = asset.name.clone();
         match fs::read_to_string(&path) {
             Ok(text) => {
+                let fingerprint = asset::fingerprint_bytes(text.as_bytes());
                 let lines: Vec<String> = text.split('\n').map(str::to_string).collect();
                 let mut textarea = TextArea::new(lines);
                 textarea.set_tab_length(4);
@@ -1381,6 +1881,7 @@ impl App {
                     label,
                     textarea,
                     dirty: false,
+                    fingerprint,
                 });
                 self.discard_prompt = false;
                 self.mode = Mode::Edit;
@@ -1393,21 +1894,59 @@ impl App {
     }
 
     fn save_editor(&mut self) {
+        if self.saving {
+            return;
+        }
+        let bundle = self
+            .current()
+            .map(|asset| asset.is_bundle())
+            .unwrap_or(false);
         let Some(editor) = self.editor.as_ref() else {
             return;
         };
         let path = editor.path.clone();
+        let expected = editor.fingerprint;
         let text = editor.textarea.lines().join("\n");
-        match write_atomic(&path, &text) {
-            Ok(()) => {
-                if let Some(editor) = self.editor.as_mut() {
-                    editor.dirty = false;
-                }
-                self.reload(true);
-                self.set_status(format!("Saved {}", path.display()), Level::Success);
+        let history_root = self.data_dir.join("history");
+        let history_cfg = self.cfg.history.clone();
+        let (sender, receiver) = mpsc::channel();
+        let worker_path = path.clone();
+        thread::spawn(move || {
+            let current = fs::read(&worker_path).ok();
+            if current
+                .as_deref()
+                .map(asset::fingerprint_bytes)
+                .is_none_or(|fingerprint| fingerprint != expected)
+            {
+                let _ = sender.send(BackgroundResult::Save {
+                    path: worker_path,
+                    note: None,
+                    result: Err("file changed on disk; reopen the editor".into()),
+                });
+                return;
             }
-            Err(error) => self.set_status(format!("Save failed: {error}"), Level::Error),
-        }
+            let note = history::snapshot_before_write(
+                &history_root,
+                &worker_path,
+                bundle,
+                "edit",
+                &history_cfg,
+            );
+            let result =
+                asset::write_atomic(&worker_path, &text).map_err(|error| error.to_string());
+            let _ = sender.send(BackgroundResult::Save {
+                path: worker_path,
+                note,
+                result,
+            });
+        });
+        self.saving = true;
+        self.background = Some(BackgroundJob {
+            receiver,
+            label: "saving".into(),
+            started: Instant::now(),
+        });
+        self.set_status(format!("Saving {}", path.display()), Level::Info);
     }
 
     fn close_editor(&mut self) {
@@ -1715,6 +2254,16 @@ impl App {
                 let kind = self.kind_filter.unwrap_or(Kind::Skill);
                 self.open_install_form(kind);
             }
+            Action::Lint => self.open_lint(),
+            Action::History => self.open_history(),
+            Action::Export => self.export_current(),
+            Action::Import => {
+                self.import_form = Some(ImportForm::new(
+                    &self.cfg,
+                    self.kind_filter.unwrap_or(Kind::Skill),
+                ));
+                self.mode = Mode::Import;
+            }
             Action::EditInline => {
                 if self.view == View::Assets {
                     self.open_editor();
@@ -1933,6 +2482,19 @@ impl App {
     }
 
     fn perform_delete(&mut self, path: &Path, label: &str) {
+        let bundle = self
+            .assets
+            .iter()
+            .find(|asset| paths_equal(&asset.path, path))
+            .map(Asset::is_bundle)
+            .unwrap_or(false);
+        let _ = history::snapshot_before_write(
+            &self.data_dir.join("history"),
+            path,
+            bundle,
+            "delete",
+            &self.cfg.history,
+        );
         let result = if self.cfg.behavior.trash {
             asset::trash_path(path, &self.data_dir).map(Some)
         } else {
@@ -2010,6 +2572,18 @@ impl App {
                 {
                     form.url.set(url);
                     form.focus = InstallField::Kind;
+                }
+            }
+            "lint" | "validate" => self.run_action(Action::Lint),
+            "history" | "versions" => self.run_action(Action::History),
+            "export" | "x" => self.run_action(Action::Export),
+            "import" => {
+                self.run_action(Action::Import);
+                if let Some(path) = argument
+                    && let Some(form) = self.import_form.as_mut()
+                {
+                    form.path.set(path);
+                    form.focus = ImportField::Kind;
                 }
             }
             "edit" | "e" => self.run_action(Action::Edit),
@@ -2525,6 +3099,17 @@ mod tests {
         KeyEvent::new(code, KeyModifiers::CONTROL)
     }
 
+    fn wait_for_save(app: &mut App) {
+        for _ in 0..500 {
+            app.tick();
+            if !app.saving {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        panic!("background save did not finish");
+    }
+
     #[test]
     fn inline_editor_saves_changes() {
         let dir = tempfile::tempdir().unwrap();
@@ -2544,6 +3129,7 @@ mod tests {
         app.on_key(key(KeyCode::Char('X')));
         assert!(app.editor.as_ref().unwrap().dirty);
         app.on_key(ctrl(KeyCode::Char('s')));
+        wait_for_save(&mut app);
         assert!(!app.editor.as_ref().unwrap().dirty);
         let saved = fs::read_to_string(&path).unwrap();
         assert!(saved.starts_with('X'), "{saved:?}");
@@ -2553,6 +3139,26 @@ mod tests {
         assert_eq!(app.mode, Mode::Normal);
         assert!(app.editor.is_none());
         assert_eq!(app.current().unwrap().name, "demo");
+    }
+
+    #[test]
+    fn inline_editor_refuses_to_overwrite_external_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let skill = dir.path().join("skills").join("demo");
+        fs::create_dir_all(&skill).unwrap();
+        let path = skill.join("SKILL.md");
+        let original = "---\nname: demo\ndescription: Demo\n---\n";
+        let external = "---\nname: demo\ndescription: External\n---\n";
+        fs::write(&path, original).unwrap();
+
+        let mut app = app_with_sources(dir.path());
+        app.on_key(key(KeyCode::Enter));
+        app.on_key(key(KeyCode::Char('X')));
+        fs::write(&path, external).unwrap();
+        app.on_key(ctrl(KeyCode::Char('s')));
+        wait_for_save(&mut app);
+        assert_eq!(fs::read_to_string(&path).unwrap(), external);
+        assert!(app.editor.as_ref().unwrap().dirty);
     }
 
     #[test]
@@ -2597,10 +3203,12 @@ mod tests {
         app.on_key(key(KeyCode::Char('X')));
         app.on_key(ctrl(KeyCode::Char('z')));
         app.on_key(ctrl(KeyCode::Char('s')));
+        wait_for_save(&mut app);
         assert_eq!(fs::read_to_string(&path).unwrap(), original);
 
         app.on_key(ctrl(KeyCode::Char('r')));
         app.on_key(ctrl(KeyCode::Char('s')));
+        wait_for_save(&mut app);
         assert!(fs::read_to_string(&path).unwrap().starts_with('X'));
     }
 

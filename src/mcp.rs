@@ -1,0 +1,2088 @@
+//! Model Context Protocol server over stdio.
+//!
+//! `arsenal mcp` speaks newline-delimited JSON-RPC 2.0 on stdin/stdout. It
+//! exposes the configured asset roots as MCP tools and resources so an agent
+//! can inspect, create, edit, install, and remove assets without the TUI.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::{self, BufRead, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::UNIX_EPOCH;
+
+use anyhow::{Context, Result};
+use fuzzy_matcher::skim::SkimMatcherV2;
+use serde_json::{Value, json};
+use walkdir::WalkDir;
+
+use crate::ai;
+use crate::asset::{self, Asset, Kind};
+use crate::config::{self, Config, Source};
+use crate::history;
+use crate::install;
+use crate::lint;
+use crate::runs;
+use crate::search::{self, SortMode};
+use crate::transfer;
+
+const LATEST_PROTOCOL: &str = "2025-11-25";
+const SUPPORTED_PROTOCOLS: [&str; 4] = ["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"];
+const MAX_LIST: usize = 1000;
+const MAX_SKILL_FILES: usize = 200;
+const MAX_MESSAGE_BYTES: usize = 8 * 1024 * 1024;
+const MAX_READ_BYTES: u64 = 8 * 1024 * 1024;
+
+struct RpcError {
+    code: i64,
+    message: String,
+}
+
+impl RpcError {
+    fn invalid_params(message: impl Into<String>) -> Self {
+        RpcError {
+            code: -32602,
+            message: message.into(),
+        }
+    }
+
+    fn not_found(message: impl Into<String>) -> Self {
+        RpcError {
+            code: -32002,
+            message: message.into(),
+        }
+    }
+}
+
+type RpcResult = std::result::Result<Value, RpcError>;
+
+#[derive(Debug)]
+enum ToolError {
+    Invalid(String),
+    Failed(String),
+}
+
+impl ToolError {
+    fn invalid(message: impl Into<String>) -> Self {
+        ToolError::Invalid(message.into())
+    }
+}
+
+impl std::fmt::Display for ToolError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ToolError::Invalid(message) | ToolError::Failed(message) => f.write_str(message),
+        }
+    }
+}
+
+impl From<String> for ToolError {
+    fn from(message: String) -> Self {
+        ToolError::Failed(message)
+    }
+}
+
+impl From<&str> for ToolError {
+    fn from(message: &str) -> Self {
+        ToolError::Failed(message.to_string())
+    }
+}
+
+type ToolResult = std::result::Result<Value, ToolError>;
+
+pub struct Server {
+    cfg: Config,
+    config_path: PathBuf,
+    protocol: String,
+}
+
+impl Server {
+    pub fn new(cfg: Config, config_path: PathBuf) -> Self {
+        Server {
+            cfg,
+            config_path,
+            protocol: LATEST_PROTOCOL.to_string(),
+        }
+    }
+
+    fn supports_batches(&self) -> bool {
+        matches!(self.protocol.as_str(), "2024-11-05" | "2025-03-26")
+    }
+
+    /// Handle one JSON-RPC message. Notifications return `None`.
+    pub fn handle(&mut self, request: &Value) -> Option<Value> {
+        if let Some(requests) = request.as_array() {
+            if !self.supports_batches() {
+                return Some(rpc_error(
+                    Value::Null,
+                    -32600,
+                    "Invalid Request: batch requests are not supported".into(),
+                ));
+            }
+            if requests.is_empty() {
+                return Some(rpc_error(
+                    Value::Null,
+                    -32600,
+                    "Invalid Request: empty batch".into(),
+                ));
+            }
+            let responses: Vec<Value> = requests
+                .iter()
+                .filter_map(|request| self.handle(request))
+                .collect();
+            if responses.is_empty() {
+                return None;
+            }
+            return Some(Value::Array(responses));
+        }
+        if let Some(version) = request.get("jsonrpc")
+            && version.as_str() != Some("2.0")
+        {
+            return Some(rpc_error(
+                request.get("id").cloned().unwrap_or(Value::Null),
+                -32600,
+                "Invalid Request: unsupported jsonrpc version".into(),
+            ));
+        }
+        let id = request.get("id").cloned();
+        if let Some(id) = &id
+            && !matches!(id, Value::String(_) | Value::Number(_) | Value::Null)
+        {
+            return Some(rpc_error(
+                Value::Null,
+                -32600,
+                "Invalid Request: id must be a string, number, or null".into(),
+            ));
+        }
+        let Some(method) = request.get("method").and_then(Value::as_str) else {
+            return Some(rpc_error(
+                id.unwrap_or(Value::Null),
+                -32600,
+                "Invalid Request: missing method".into(),
+            ));
+        };
+        let id = id?;
+        let params = request.get("params").cloned().unwrap_or_else(|| json!({}));
+
+        let outcome = match method {
+            "initialize" => Ok(self.initialize(&params)),
+            "ping" => Ok(json!({})),
+            "tools/list" => Ok(json!({ "tools": tools() })),
+            "tools/call" => self.call_tool(&params),
+            "resources/list" => self.list_resources(),
+            "resources/templates/list" => Ok(json!({ "resourceTemplates": [] })),
+            "resources/read" => self.read_resource(&params),
+            "logging/setLevel" => Ok(json!({})),
+            "completion/complete" => Ok(json!({ "completion": { "values": [] } })),
+            _ => Err(RpcError {
+                code: -32601,
+                message: format!("Method not found: {method}"),
+            }),
+        };
+
+        Some(match outcome {
+            Ok(result) => rpc_result(id, result),
+            Err(error) => rpc_error(id, error.code, error.message),
+        })
+    }
+
+    fn initialize(&mut self, params: &Value) -> Value {
+        let requested = params
+            .get("protocolVersion")
+            .and_then(Value::as_str)
+            .unwrap_or(LATEST_PROTOCOL);
+        let protocol = if SUPPORTED_PROTOCOLS.contains(&requested) {
+            requested
+        } else {
+            LATEST_PROTOCOL
+        };
+        self.protocol = protocol.to_string();
+        json!({
+            "protocolVersion": protocol,
+            "capabilities": {
+                "tools": { "listChanged": false },
+                "resources": { "subscribe": false, "listChanged": false }
+            },
+            "serverInfo": {
+                "name": "arsenal",
+                "title": "Arsenal",
+                "version": env!("CARGO_PKG_VERSION")
+            },
+            "instructions": format!(
+                "Arsenal manages Markdown skills, agents, commands, rules, and snippets in configured source roots. \
+                 Use list_assets to discover assets and read_asset to inspect one. Use create_asset, write_asset, \
+                 install_asset, and delete_asset to change them. lint_asset validates an asset; list_versions, \
+                 diff_version, and restore_version operate on snapshots; export_asset and import_asset move bundles; \
+                 test_asset and list_test_runs record model telemetry. Writes are restricted to configured sources; \
+                 deletes move assets to the trash unless purge is true. Configuration: {}",
+                self.config_path.display()
+            )
+        })
+    }
+
+    fn call_tool(&mut self, params: &Value) -> RpcResult {
+        let name = params
+            .get("name")
+            .and_then(Value::as_str)
+            .ok_or_else(|| RpcError::invalid_params("`name` is required"))?;
+        let arguments = params
+            .get("arguments")
+            .cloned()
+            .unwrap_or_else(|| json!({}));
+        if !arguments.is_object() {
+            return Err(RpcError::invalid_params("`arguments` must be an object"));
+        }
+
+        let outcome = match name {
+            "list_assets" => self.list_assets(&arguments),
+            "read_asset" => self.read_asset(&arguments),
+            "create_asset" => self.create_asset(&arguments),
+            "write_asset" => self.write_asset(&arguments),
+            "delete_asset" => self.delete_asset(&arguments),
+            "install_asset" => self.install_asset(&arguments),
+            "lint_asset" => self.lint_asset(&arguments),
+            "list_versions" => self.list_versions(&arguments),
+            "diff_version" => self.diff_version(&arguments),
+            "restore_version" => self.restore_version(&arguments),
+            "export_asset" => self.export_asset(&arguments),
+            "import_asset" => self.import_asset(&arguments),
+            "test_asset" => self.test_asset(&arguments),
+            "list_test_runs" => self.list_test_runs(&arguments),
+            "list_sources" => self.list_sources(),
+            "server_health" => Ok(health_value(&self.cfg, &self.config_path).0),
+            _ => return Err(RpcError::invalid_params(format!("Unknown tool: {name}"))),
+        };
+
+        Ok(match outcome {
+            Ok(value) => tool_text(value, false),
+            Err(ToolError::Invalid(message)) => {
+                if self.protocol == "2025-11-25" {
+                    tool_text(Value::String(message), true)
+                } else {
+                    return Err(RpcError::invalid_params(message));
+                }
+            }
+            Err(ToolError::Failed(message)) => tool_text(Value::String(message), true),
+        })
+    }
+
+    fn scan(&self) -> Vec<Asset> {
+        let report = asset::scan(&self.cfg.sources, &self.cfg.behavior);
+        for warning in report.warnings {
+            eprintln!("arsenal mcp: {warning}");
+        }
+        report.assets
+    }
+
+    fn list_assets(&self, args: &Value) -> ToolResult {
+        let kind = optional_kind(args)?;
+        let query = optional_str(args, "query")?.unwrap_or_default();
+        let content = optional_bool(args, "content")?.unwrap_or(self.cfg.search.content);
+        let limit = optional_usize(args, "limit")?
+            .unwrap_or(100)
+            .clamp(1, MAX_LIST);
+        let assets = self.scan();
+        let matcher = SkimMatcherV2::default();
+        let ids = search::select(&assets, kind, &query, SortMode::Kind, content, &matcher);
+        let total = ids.len();
+        let items: Vec<Value> = ids
+            .into_iter()
+            .take(limit)
+            .map(|index| asset_summary(&assets[index]))
+            .collect();
+        let returned = items.len();
+        Ok(json!({
+            "total": total,
+            "returned": returned,
+            "truncated": returned < total,
+            "assets": items
+        }))
+    }
+
+    fn read_asset(&self, args: &Value) -> ToolResult {
+        let assets = self.scan();
+        let asset = resolve_asset(&assets, args)?;
+        let content = read_text_limited(&asset.path)?;
+        let mut result = json!({
+            "asset": asset_summary(asset),
+            "content": content
+        });
+        if asset.kind == Kind::Skill
+            && asset.is_bundle()
+            && let Some(directory) = asset.path.parent()
+        {
+            result["files"] = Value::Array(skill_files(directory));
+        }
+        Ok(result)
+    }
+
+    fn create_asset(&self, args: &Value) -> ToolResult {
+        let kind = required_kind(args)?;
+        let name = required_str(args, "name")?;
+        asset::validate_name(&name).map_err(ToolError::invalid)?;
+        let description = optional_str(args, "description")?.unwrap_or_default();
+        let source = self.choose_source(kind, optional_str(args, "dest")?)?;
+        let path = asset::asset_path(&source, kind, &name);
+        let _lock = lock_asset(&path)?;
+        let existed = path.exists();
+        if existed && !optional_bool(args, "overwrite")?.unwrap_or(false) {
+            return Err(ToolError::invalid(format!(
+                "{} already exists; pass overwrite: true to replace it",
+                path.display()
+            )));
+        }
+        let content = match args.get("content") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(text)) => Some(text.clone()),
+            Some(_) => return Err("`content` must be a string".into()),
+        };
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|error| format!("creating {}: {error}", parent.display()))?;
+        }
+        let document =
+            content.unwrap_or_else(|| asset::template(kind, &asset::slugify(&name), &description));
+        if document.len() as u64 > MAX_READ_BYTES {
+            return Err(ToolError::invalid("content exceeds the maximum asset size"));
+        }
+        let history_note = if existed {
+            history::snapshot_before_write(
+                &data_root("history"),
+                &path,
+                kind == Kind::Skill,
+                "mcp create overwrite",
+                &self.cfg.history,
+            )
+        } else {
+            None
+        };
+        asset::write_atomic(&path, &document)
+            .map_err(|error| format!("writing {}: {error}", path.display()))?;
+        let actual_name = Asset::load(&path, kind, &source.path)
+            .map(|asset| asset.name)
+            .unwrap_or(name);
+        Ok(json!({
+            "created": !existed,
+            "overwritten": existed,
+            "kind": kind.as_str(),
+            "name": actual_name,
+            "path": path.display().to_string(),
+            "history": history_note
+        }))
+    }
+
+    fn write_asset(&self, args: &Value) -> ToolResult {
+        let content = required_text(args, "content")?;
+        if content.len() as u64 > MAX_READ_BYTES {
+            return Err(ToolError::invalid("content exceeds the maximum asset size"));
+        }
+        let assets = self.scan();
+        let asset = resolve_asset(&assets, args)?;
+        let expected = asset.fingerprint;
+        let _lock = lock_asset(&asset.path)?;
+        let current = fs::read(&asset.path)
+            .map_err(|error| format!("reading {}: {error}", asset.path.display()))?;
+        if asset::fingerprint_bytes(&current) != expected {
+            return Err(ToolError::invalid(format!(
+                "`{}` changed since it was read; rescan and retry",
+                asset.path.display()
+            )));
+        }
+        let history_note = history::snapshot_before_write(
+            &data_root("history"),
+            &asset.path,
+            asset.is_bundle(),
+            "mcp write",
+            &self.cfg.history,
+        );
+        asset::write_atomic(&asset.path, &content)
+            .map_err(|error| format!("writing {}: {error}", asset.path.display()))?;
+        Ok(json!({
+            "updated": true,
+            "kind": asset.kind.as_str(),
+            "name": asset.name,
+            "path": asset.path.display().to_string(),
+            "bytes": content.len(),
+            "history": history_note
+        }))
+    }
+
+    fn delete_asset(&self, args: &Value) -> ToolResult {
+        let assets = self.scan();
+        let asset = resolve_asset(&assets, args)?;
+        let purge = optional_bool(args, "purge")?.unwrap_or(false);
+        let _lock = lock_asset(&asset.path)?;
+        let target = removal_target(asset);
+        let history_note = history::snapshot_before_write(
+            &data_root("history"),
+            &asset.path,
+            asset.is_bundle(),
+            "mcp delete",
+            &self.cfg.history,
+        );
+        let trashed = if purge || !self.cfg.behavior.trash {
+            if target.is_dir() {
+                fs::remove_dir_all(&target)
+            } else {
+                fs::remove_file(&target)
+            }
+            .map_err(|error| format!("removing {}: {error}", target.display()))?;
+            None
+        } else {
+            Some(
+                asset::trash_path(&target, &config::data_dir())
+                    .map_err(|error| format!("trashing {}: {error}", target.display()))?,
+            )
+        };
+        Ok(json!({
+            "deleted": true,
+            "kind": asset.kind.as_str(),
+            "name": asset.name,
+            "path": target.display().to_string(),
+            "trash": trashed.map(|path| path.display().to_string()),
+            "history": history_note
+        }))
+    }
+
+    fn install_asset(&self, args: &Value) -> ToolResult {
+        let _lock = lock_named("install")?;
+        let url = required_str(args, "url")?;
+        if !mcp_install_url_allowed(&url) {
+            return Err(ToolError::invalid(
+                "MCP install accepts only public HTTP(S)/SSH/git repositories; use the CLI for local or private hosts",
+            ));
+        }
+        let kind = optional_kind(args)?.unwrap_or(Kind::Skill);
+        let source = match optional_str(args, "dest")? {
+            Some(dest) => Some(self.choose_source(kind, Some(dest))?),
+            None => None,
+        };
+        let dest = match source {
+            Some(source) => source.resolved(),
+            None => self
+                .cfg
+                .install_source(kind)
+                .map(Source::resolved)
+                .ok_or_else(|| {
+                    format!(
+                        "no configured {} source; add one with `arsenal sources add` or pass dest",
+                        kind.plural()
+                    )
+                })?,
+        };
+        let request = install::Request {
+            url,
+            kind,
+            dest,
+            name: optional_str(args, "name")?,
+            reference: optional_str(args, "ref")?,
+            subdir: optional_str(args, "subdir")?,
+            force: optional_bool(args, "force")?.unwrap_or(false),
+            trash_dir: None,
+        };
+        let installed = install::install(&request).map_err(|error| format!("{error:#}"))?;
+        Ok(json!({
+            "installed": true,
+            "kind": installed.kind.as_str(),
+            "name": installed.name,
+            "path": installed.path.display().to_string(),
+            "files": installed.files
+        }))
+    }
+
+    fn lint_asset(&self, args: &Value) -> ToolResult {
+        let assets = self.scan();
+        let asset = resolve_asset(&assets, args)?;
+        let report = lint::lint(asset, &self.cfg.lint);
+        Ok(json!({
+            "asset": asset_summary(asset),
+            "valid": report.valid(),
+            "errors": report.errors,
+            "warnings": report.warnings,
+            "diagnostics": report.diagnostics
+        }))
+    }
+
+    fn list_versions(&self, args: &Value) -> ToolResult {
+        let assets = self.scan();
+        let asset = resolve_asset(&assets, args)?;
+        let versions = history::list(&data_root("history"), &asset.path, asset.is_bundle())
+            .map_err(|error| format!("{error:#}"))?;
+        Ok(json!({
+            "asset": asset_summary(asset),
+            "versions": versions
+        }))
+    }
+
+    fn diff_version(&self, args: &Value) -> ToolResult {
+        let assets = self.scan();
+        let asset = resolve_asset(&assets, args)?;
+        let from = optional_u32(args, "from")?;
+        let to = optional_u32(args, "to")?;
+        let diff = history::diff(
+            &data_root("history"),
+            &asset.path,
+            asset.is_bundle(),
+            from,
+            to,
+            true,
+        )
+        .map_err(|error| format!("{error:#}"))?;
+        Ok(json!({
+            "asset": asset_summary(asset),
+            "from": from,
+            "to": to,
+            "diff": diff
+        }))
+    }
+
+    fn restore_version(&self, args: &Value) -> ToolResult {
+        let assets = self.scan();
+        let asset = resolve_asset(&assets, args)?;
+        let version = required_u32(args, "version")?;
+        let _lock = lock_asset(&asset.path)?;
+        let snapshot = history::restore(
+            &data_root("history"),
+            &asset.path,
+            asset.is_bundle(),
+            version,
+            &self.cfg.history,
+            &config::data_dir(),
+        )
+        .map_err(|error| format!("{error:#}"))?;
+        let restored =
+            Asset::load(&asset.path, asset.kind, &asset.source).unwrap_or_else(|_| asset.clone());
+        Ok(json!({
+            "asset": asset_summary(&restored),
+            "restored": snapshot.version,
+            "files": snapshot.files.len(),
+            "trash": data_root("trash").display().to_string()
+        }))
+    }
+
+    fn export_asset(&self, args: &Value) -> ToolResult {
+        let assets = self.scan();
+        let asset = resolve_asset(&assets, args)?;
+        let dest = required_str(args, "dest")?;
+        let format_arg = optional_str(args, "format")?.unwrap_or_else(|| "zip".into());
+        let format = transfer::Format::parse(&format_arg).ok_or_else(|| {
+            ToolError::invalid(format!("format must be zip or dir, got `{format_arg}`"))
+        })?;
+        let force = optional_bool(args, "force")?.unwrap_or(false);
+        let destination = config::literal_path(&dest);
+        if !self.destination_allowed(&destination) {
+            return Err(ToolError::invalid(
+                "export destination must be inside a configured source or the Arsenal exports directory",
+            ));
+        }
+        let path = transfer::export_asset(asset, &destination, format, force, &config::data_dir())
+            .map_err(|error| format!("{error:#}"))?;
+        Ok(json!({
+            "exported": true,
+            "kind": asset.kind.as_str(),
+            "name": asset.name,
+            "path": path.display().to_string()
+        }))
+    }
+
+    fn import_asset(&self, args: &Value) -> ToolResult {
+        let _lock = lock_named("import")?;
+        let path = required_str(args, "path")?;
+        let kind = optional_kind(args)?.unwrap_or(Kind::Skill);
+        let source = self.choose_source(kind, optional_str(args, "dest")?)?;
+        let conflict = transfer::Conflict::parse(
+            &optional_str(args, "on_conflict")?.unwrap_or_else(|| "skip".into()),
+        )
+        .ok_or_else(|| ToolError::invalid("on_conflict must be skip, overwrite, or rename"))?;
+        let dry_run = optional_bool(args, "dry_run")?.unwrap_or(false);
+        let allow_invalid = optional_bool(args, "allow_invalid")?.unwrap_or(false);
+        let source_path = config::literal_path(&path);
+        if !self.source_allowed(&source_path) {
+            return Err(ToolError::invalid(
+                "import source must be inside a configured source or the Arsenal exports directory",
+            ));
+        }
+        let report = transfer::import_path(
+            &source_path,
+            kind,
+            &source,
+            conflict,
+            dry_run,
+            allow_invalid,
+            &self.cfg.lint,
+            &self.cfg.history,
+            &data_root("history"),
+            &config::data_dir(),
+        )
+        .map_err(|error| format!("{error:#}"))?;
+        if report.failed > 0 {
+            let text = serde_json::to_string(&report)
+                .map_err(|error| ToolError::Failed(error.to_string()))?;
+            return Err(ToolError::Failed(text));
+        }
+        serde_json::to_value(report).map_err(|error| ToolError::Failed(error.to_string()))
+    }
+
+    fn test_asset(&self, args: &Value) -> ToolResult {
+        let assets = self.scan();
+        let asset = resolve_asset(&assets, args)?;
+        let model = optional_str(args, "model")?
+            .filter(|model| !model.trim().is_empty())
+            .unwrap_or_else(|| self.cfg.ai.model.clone());
+        let message = required_text(args, "message")?;
+        if message.len() as u64 > MAX_READ_BYTES {
+            return Err(ToolError::invalid("message exceeds the maximum test size"));
+        }
+        let mut values = BTreeMap::new();
+        if let Some(Value::Object(map)) = args.get("arguments") {
+            for (key, value) in map {
+                if let Some(value) = value.as_str() {
+                    values.insert(
+                        key.trim_start_matches('$').to_ascii_uppercase(),
+                        value.to_string(),
+                    );
+                }
+            }
+        }
+        let prompt = crate::prompt::build(asset, &values, &self.cfg.ai)
+            .map_err(|error| format!("{error:#}"))?;
+        let prompt_hash = crate::prompt::prompt_hash(&prompt.system);
+        let started = std::time::Instant::now();
+        match ai::run(asset, &self.cfg.ai, &model, &values, &message, &mut |_| {}) {
+            Ok(outcome) => {
+                let record = runs::RunRecord {
+                    at: 0,
+                    kind: asset.kind,
+                    name: asset.name.clone(),
+                    asset_path: asset.path.display().to_string(),
+                    model: model.clone(),
+                    prompt_hash,
+                    prompt_bytes: outcome.prompt.len(),
+                    args: values,
+                    user_message: message.clone(),
+                    response: outcome.completion.text.clone(),
+                    prompt_tokens: outcome.completion.usage.prompt_tokens,
+                    completion_tokens: outcome.completion.usage.completion_tokens,
+                    total_tokens: outcome.completion.usage.total_tokens,
+                    latency_ms: outcome.completion.latency_ms,
+                    ttft_ms: outcome.completion.ttft_ms,
+                    status: "completed".into(),
+                    error: None,
+                };
+                let path = runs::record(&data_root("runs"), asset, record.clone())
+                    .map_err(|error| format!("{error:#}"))?;
+                Ok(json!({
+                    "run": record,
+                    "path": path.display().to_string(),
+                    "inlined_files": outcome.stats.inlined,
+                    "summarized_files": outcome.stats.summarized,
+                    "placeholders": outcome.stats.placeholders
+                }))
+            }
+            Err(error) => {
+                let record = runs::RunRecord {
+                    at: 0,
+                    kind: asset.kind,
+                    name: asset.name.clone(),
+                    asset_path: asset.path.display().to_string(),
+                    model,
+                    prompt_hash,
+                    prompt_bytes: prompt.system.len(),
+                    args: values,
+                    user_message: message,
+                    response: String::new(),
+                    prompt_tokens: None,
+                    completion_tokens: None,
+                    total_tokens: None,
+                    latency_ms: started.elapsed().as_millis() as u64,
+                    ttft_ms: None,
+                    status: "error".into(),
+                    error: Some(format!("{error:#}")),
+                };
+                let _ = runs::record(&data_root("runs"), asset, record);
+                Err(ToolError::Failed(format!("{error:#}")))
+            }
+        }
+    }
+
+    fn list_test_runs(&self, args: &Value) -> ToolResult {
+        let assets = self.scan();
+        let asset = resolve_asset(&assets, args)?;
+        let runs = runs::list(&data_root("runs"), asset).map_err(|error| format!("{error:#}"))?;
+        Ok(json!({
+            "asset": asset_summary(asset),
+            "runs": runs
+        }))
+    }
+
+    fn list_sources(&self) -> ToolResult {
+        let sources: Vec<Value> = self
+            .cfg
+            .sources
+            .iter()
+            .map(|source| {
+                json!({
+                    "kind": source.kind.as_str(),
+                    "path": source.path,
+                    "resolved": source.resolved().display().to_string(),
+                    "label": source.label,
+                    "exists": source.resolved().is_dir()
+                })
+            })
+            .collect();
+        Ok(json!({ "sources": sources }))
+    }
+
+    fn list_resources(&self) -> RpcResult {
+        let assets = self.scan();
+        let resources: Vec<Value> = assets
+            .iter()
+            .map(|asset| {
+                json!({
+                    "uri": file_uri(&canonical(&asset.path)),
+                    "name": format!("{}: {}", asset.kind.as_str(), asset.name),
+                    "description": asset.description,
+                    "mimeType": "text/markdown",
+                    "size": asset.size
+                })
+            })
+            .take(MAX_LIST)
+            .collect();
+        Ok(json!({ "resources": resources }))
+    }
+
+    fn read_resource(&self, params: &Value) -> RpcResult {
+        let uri = params
+            .get("uri")
+            .and_then(Value::as_str)
+            .ok_or_else(|| RpcError::invalid_params("`uri` is required"))?;
+        let path = path_from_file_uri(uri).ok_or_else(|| {
+            RpcError::invalid_params("`uri` must be a file:// URL returned by resources/list")
+        })?;
+        let target = canonical(&path);
+        let assets = self.scan();
+        let asset = assets
+            .iter()
+            .find(|asset| canonical(&asset.path) == target)
+            .ok_or_else(|| RpcError::not_found(format!("unknown resource `{uri}`")))?;
+        let metadata = fs::metadata(&asset.path).map_err(|error| RpcError {
+            code: -32603,
+            message: format!("reading {}: {error}", asset.path.display()),
+        })?;
+        if metadata.len() > MAX_READ_BYTES {
+            return Err(RpcError {
+                code: -32603,
+                message: format!("asset is larger than {MAX_READ_BYTES} bytes"),
+            });
+        }
+        let text = fs::read_to_string(&asset.path).map_err(|error| RpcError {
+            code: -32603,
+            message: format!("reading {}: {error}", asset.path.display()),
+        })?;
+        Ok(json!({
+            "contents": [{
+                "uri": uri,
+                "mimeType": "text/markdown",
+                "text": text
+            }]
+        }))
+    }
+
+    fn destination_allowed(&self, path: &Path) -> bool {
+        let roots = self.allowed_roots();
+        let target = normalized_path(path);
+        roots.iter().any(|root| target.starts_with(root))
+    }
+
+    fn source_allowed(&self, path: &Path) -> bool {
+        self.destination_allowed(path)
+    }
+
+    fn allowed_roots(&self) -> Vec<PathBuf> {
+        let mut roots: Vec<PathBuf> = self
+            .cfg
+            .sources
+            .iter()
+            .map(|source| canonical(&source.resolved()))
+            .collect();
+        let exports = config::data_dir().join("exports");
+        let _ = fs::create_dir_all(&exports);
+        roots.push(canonical(&exports));
+        roots
+    }
+
+    fn choose_source(
+        &self,
+        kind: Kind,
+        dest: Option<String>,
+    ) -> std::result::Result<Source, ToolError> {
+        if let Some(dest) = dest {
+            let target = canonical(&config::literal_path(&dest));
+            return self
+                .cfg
+                .sources
+                .iter()
+                .find(|source| source.kind == kind && canonical(&source.resolved()) == target)
+                .cloned()
+                .ok_or_else(|| {
+                    ToolError::invalid(format!(
+                        "`{dest}` is not a configured {} source; call list_sources",
+                        kind.as_str()
+                    ))
+                });
+        }
+        self.cfg.install_source(kind).cloned().ok_or_else(|| {
+            ToolError::invalid(format!(
+                "no configured {} source; add one with `arsenal sources add` or pass dest",
+                kind.plural()
+            ))
+        })
+    }
+}
+
+enum InputLine {
+    Eof,
+    TooLarge,
+    Data(Vec<u8>),
+}
+
+fn read_line_limited<R: BufRead>(reader: &mut R, max: usize) -> io::Result<InputLine> {
+    let mut line = Vec::new();
+    let mut too_large = false;
+    let mut read_any = false;
+    loop {
+        let buf = reader.fill_buf()?;
+        if buf.is_empty() {
+            if !read_any {
+                return Ok(InputLine::Eof);
+            }
+            break;
+        }
+        let newline = buf.iter().position(|byte| *byte == b'\n');
+        let take = newline.unwrap_or(buf.len());
+        read_any = true;
+        if !too_large {
+            if line.len() + take > max {
+                too_large = true;
+            } else {
+                line.extend_from_slice(&buf[..take]);
+            }
+        }
+        reader.consume(take + usize::from(newline.is_some()));
+        if newline.is_some() {
+            break;
+        }
+    }
+    if too_large {
+        Ok(InputLine::TooLarge)
+    } else {
+        Ok(InputLine::Data(line))
+    }
+}
+
+fn is_long_call(request: &Value) -> bool {
+    request.get("method").and_then(Value::as_str) == Some("tools/call")
+        && request
+            .get("params")
+            .and_then(|params| params.get("name"))
+            .and_then(Value::as_str)
+            .is_some_and(|name| {
+                matches!(
+                    name,
+                    "test_asset"
+                        | "install_asset"
+                        | "import_asset"
+                        | "export_asset"
+                        | "restore_version"
+                )
+            })
+}
+
+fn write_shared(stdout: &Arc<Mutex<io::Stdout>>, message: &Value) -> Result<()> {
+    let mut out = stdout
+        .lock()
+        .map_err(|_| anyhow::anyhow!("stdout lock poisoned"))?;
+    write_message(&mut *out, message)
+}
+
+pub fn serve(cfg: Config, config_path: PathBuf) -> Result<()> {
+    let stdin = io::stdin();
+    let mut reader = stdin.lock();
+    let stdout = Arc::new(Mutex::new(io::stdout()));
+    let active = Arc::new(AtomicUsize::new(0));
+    let mut handles = Vec::new();
+    let mut server = Server::new(cfg, config_path);
+    loop {
+        let line = match read_line_limited(&mut reader, MAX_MESSAGE_BYTES)? {
+            InputLine::Eof => break,
+            InputLine::TooLarge => {
+                write_shared(
+                    &stdout,
+                    &rpc_error(
+                        Value::Null,
+                        -32600,
+                        "Invalid Request: message too large".into(),
+                    ),
+                )?;
+                continue;
+            }
+            InputLine::Data(line) => line,
+        };
+        let line = match String::from_utf8(line) {
+            Ok(line) => line,
+            Err(_) => {
+                write_shared(
+                    &stdout,
+                    &rpc_error(Value::Null, -32700, "Parse error: invalid UTF-8".into()),
+                )?;
+                continue;
+            }
+        };
+        if line.trim().is_empty() {
+            continue;
+        }
+        let request = match serde_json::from_str::<Value>(&line) {
+            Ok(request) => request,
+            Err(error) => {
+                write_shared(
+                    &stdout,
+                    &rpc_error(Value::Null, -32700, format!("Parse error: {error}")),
+                )?;
+                continue;
+            }
+        };
+
+        if is_long_call(&request) && !request.is_array() {
+            if active.fetch_add(1, Ordering::SeqCst) >= 4 {
+                active.fetch_sub(1, Ordering::SeqCst);
+                write_shared(
+                    &stdout,
+                    &rpc_error(
+                        request.get("id").cloned().unwrap_or(Value::Null),
+                        -32600,
+                        "Invalid Request: too many concurrent long-running calls".into(),
+                    ),
+                )?;
+                continue;
+            }
+            let worker_cfg = server.cfg.clone();
+            let worker_path = server.config_path.clone();
+            let protocol = server.protocol.clone();
+            let worker_stdout = Arc::clone(&stdout);
+            let worker_active = Arc::clone(&active);
+            handles.push(thread::spawn(move || {
+                let mut worker = Server {
+                    cfg: worker_cfg,
+                    config_path: worker_path,
+                    protocol,
+                };
+                if let Some(response) = worker.handle(&request) {
+                    let _ = write_shared(&worker_stdout, &response);
+                }
+                worker_active.fetch_sub(1, Ordering::SeqCst);
+            }));
+            continue;
+        }
+
+        if let Some(response) = server.handle(&request) {
+            write_shared(&stdout, &response)?;
+        }
+    }
+    for handle in handles {
+        let _ = handle.join();
+    }
+    Ok(())
+}
+
+/// Run a one-shot preflight check without starting the server. Returns whether
+/// the configuration is healthy; the caller decides the process exit code.
+pub fn health(cfg: &Config, config_path: &Path, json: bool) -> Result<bool> {
+    let (value, healthy) = health_value(cfg, config_path);
+    if json {
+        println!("{}", serde_json::to_string_pretty(&value)?);
+    } else {
+        println!(
+            "status:    {}",
+            value["status"].as_str().unwrap_or("unknown")
+        );
+        println!("version:   {}", value["version"].as_str().unwrap_or("?"));
+        println!("protocol:  {}", value["protocol"].as_str().unwrap_or("?"));
+        println!(
+            "config:    {}",
+            value["config"].as_str().unwrap_or("unknown")
+        );
+        println!(
+            "sources:   {}/{} exist",
+            value["sources_active"], value["sources_total"]
+        );
+        println!(
+            "assets:    {} ({})",
+            value["asset_total"],
+            asset_count_summary(&value["assets"])
+        );
+        for warning in value["warnings"].as_array().into_iter().flatten() {
+            if let Some(warning) = warning.as_str() {
+                println!("warning:   {warning}");
+            }
+        }
+    }
+    io::stdout().flush().context("writing health report")?;
+    Ok(healthy)
+}
+
+fn health_value(cfg: &Config, config_path: &Path) -> (Value, bool) {
+    let report = asset::scan(&cfg.sources, &cfg.behavior);
+    let status = if report.active_sources == 0 {
+        "unhealthy"
+    } else if report.warnings.is_empty() {
+        "ok"
+    } else {
+        "degraded"
+    };
+    let healthy = status != "unhealthy";
+
+    let mut counts: BTreeMap<&'static str, usize> = BTreeMap::new();
+    for asset in &report.assets {
+        *counts.entry(asset.kind.as_str()).or_default() += 1;
+    }
+
+    let sources: Vec<Value> = cfg
+        .sources
+        .iter()
+        .map(|source| {
+            json!({
+                "kind": source.kind.as_str(),
+                "path": source.path,
+                "resolved": source.resolved().display().to_string(),
+                "label": source.label,
+                "exists": source.resolved().is_dir(),
+                "assets": report
+                    .assets
+                    .iter()
+                    .filter(|asset| asset.source == source.path)
+                    .count()
+            })
+        })
+        .collect();
+
+    let value = json!({
+        "status": status,
+        "healthy": healthy,
+        "version": env!("CARGO_PKG_VERSION"),
+        "protocol": LATEST_PROTOCOL,
+        "config": config_path.display().to_string(),
+        "sources_active": report.active_sources,
+        "sources_total": cfg.sources.len(),
+        "sources": sources,
+        "asset_total": report.assets.len(),
+        "assets": {
+            "skill": counts.get("skill").copied().unwrap_or(0),
+            "agent": counts.get("agent").copied().unwrap_or(0),
+            "command": counts.get("command").copied().unwrap_or(0),
+            "rule": counts.get("rule").copied().unwrap_or(0),
+            "snippet": counts.get("snippet").copied().unwrap_or(0)
+        },
+        "warnings": report.warnings
+    });
+    (value, healthy)
+}
+
+fn asset_count_summary(counts: &Value) -> String {
+    let summary = ["skill", "agent", "command", "rule", "snippet"]
+        .into_iter()
+        .filter_map(|kind| {
+            let count = counts[kind].as_u64().unwrap_or(0);
+            (count > 0).then(|| format!("{count} {kind}"))
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    if summary.is_empty() {
+        "none".into()
+    } else {
+        summary
+    }
+}
+
+fn write_message(out: &mut impl Write, message: &Value) -> Result<()> {
+    let mut line = serde_json::to_vec(message)?;
+    line.push(b'\n');
+    out.write_all(&line)?;
+    out.flush()?;
+    Ok(())
+}
+
+fn rpc_result(id: Value, result: Value) -> Value {
+    json!({ "jsonrpc": "2.0", "id": id, "result": result })
+}
+
+fn rpc_error(id: Value, code: i64, message: String) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "error": { "code": code, "message": message }
+    })
+}
+
+fn tool_text(value: Value, is_error: bool) -> Value {
+    let text = match value {
+        Value::String(text) => text,
+        value => serde_json::to_string_pretty(&value).unwrap_or_default(),
+    };
+    json!({
+        "content": [{ "type": "text", "text": text }],
+        "isError": is_error
+    })
+}
+
+fn asset_summary(asset: &Asset) -> Value {
+    json!({
+        "kind": asset.kind.as_str(),
+        "name": asset.name,
+        "description": asset.description,
+        "tags": asset.tags,
+        "path": asset.path.display().to_string(),
+        "source": asset.source,
+        "modified": asset
+            .modified
+            .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+            .map(|duration| duration.as_secs()),
+        "size": asset.size
+    })
+}
+
+fn tools() -> Vec<Value> {
+    let kind = json!({
+        "type": "string",
+        "enum": ["skill", "agent", "command", "rule", "snippet"]
+    });
+    let asset_ref = json!({
+        "path": {
+            "type": "string",
+            "description": "Asset file path, or a skill directory"
+        },
+        "kind": kind,
+        "name": {
+            "type": "string",
+            "description": "Asset name from frontmatter or file stem"
+        }
+    });
+
+    vec![
+        json!({
+            "name": "list_assets",
+            "title": "List assets",
+            "description": "List skills, agents, commands, rules, and snippets in the configured source roots. Supports the same fuzzy query and #tag filters as the TUI.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "kind": kind,
+                    "query": {
+                        "type": "string",
+                        "description": "Fuzzy words matched against name, kind, tags, and description; #tag filters tags"
+                    },
+                    "content": {
+                        "type": "boolean",
+                        "description": "Also match document bodies"
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": MAX_LIST,
+                        "default": 100
+                    }
+                },
+                "additionalProperties": false
+            },
+            "annotations": { "readOnlyHint": true }
+        }),
+        json!({
+            "name": "read_asset",
+            "title": "Read asset",
+            "description": "Read one asset's Markdown and metadata. For skills, also returns the files in the skill directory.",
+            "inputSchema": {
+                "type": "object",
+                "properties": asset_ref,
+                "anyOf": [{ "required": ["path"] }, { "required": ["name"] }],
+                "additionalProperties": false
+            },
+            "annotations": { "readOnlyHint": true }
+        }),
+        json!({
+            "name": "create_asset",
+            "title": "Create asset",
+            "description": "Create a new asset in a configured source root. Without content, writes Arsenal's scaffolding template.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "kind": kind,
+                    "name": { "type": "string" },
+                    "description": { "type": "string" },
+                    "content": {
+                        "type": "string",
+                        "description": "Complete Markdown document including frontmatter"
+                    },
+                    "dest": {
+                        "type": "string",
+                        "description": "Configured source root; defaults to the OMP root or the first source for the kind"
+                    },
+                    "overwrite": {
+                        "type": "boolean",
+                        "default": false
+                    }
+                },
+                "required": ["kind", "name"],
+                "additionalProperties": false
+            },
+            "annotations": { "destructiveHint": true, "idempotentHint": false }
+        }),
+        json!({
+            "name": "write_asset",
+            "title": "Write asset",
+            "description": "Replace an existing asset's complete Markdown document. Read it first unless you intend a full rewrite; writes are limited to assets found in configured sources.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "Asset file path, or a skill directory"
+                    },
+                    "kind": kind,
+                    "name": { "type": "string" },
+                    "content": {
+                        "type": "string",
+                        "description": "Complete Markdown document including frontmatter"
+                    }
+                },
+                "anyOf": [{ "required": ["path"] }, { "required": ["name"] }],
+                "required": ["content"],
+                "additionalProperties": false
+            },
+            "annotations": { "destructiveHint": true, "idempotentHint": true }
+        }),
+        json!({
+            "name": "delete_asset",
+            "title": "Delete asset",
+            "description": "Remove an asset. Skills are removed as whole directories. By default the asset moves to Arsenal's trash; purge deletes permanently.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "Asset file path, or a skill directory"
+                    },
+                    "kind": kind,
+                    "name": { "type": "string" },
+                    "purge": {
+                        "type": "boolean",
+                        "default": false
+                    }
+                },
+                "anyOf": [{ "required": ["path"] }, { "required": ["name"] }],
+                "additionalProperties": false
+            },
+            "annotations": { "destructiveHint": true, "idempotentHint": false }
+        }),
+        json!({
+            "name": "install_asset",
+            "title": "Install asset",
+            "description": "Clone an HTTP(S)/SSH/git asset into a configured source root. MCP rejects file:// repositories.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "url": {
+                        "type": "string",
+                        "description": "GitHub tree/blob/repository URL, owner/repo shorthand, or git URL"
+                    },
+                    "kind": kind,
+                    "dest": {
+                        "type": "string",
+                        "description": "Configured source root; defaults to the OMP root or the first source for the kind"
+                    },
+                    "name": { "type": "string" },
+                    "ref": {
+                        "type": "string",
+                        "description": "Git branch, tag, or commit"
+                    },
+                    "subdir": { "type": "string" },
+                    "force": {
+                        "type": "boolean",
+                        "default": false
+                    }
+                },
+                "required": ["url"],
+                "additionalProperties": false
+            },
+            "annotations": { "destructiveHint": true, "openWorldHint": true }
+        }),
+        json!({
+            "name": "lint_asset",
+            "title": "Lint asset",
+            "description": "Validate one asset's frontmatter and body against its kind's conventions and the [lint] limits.",
+            "inputSchema": {
+                "type": "object",
+                "properties": asset_ref,
+                "anyOf": [{ "required": ["path"] }, { "required": ["name"] }],
+                "additionalProperties": false
+            },
+            "annotations": { "readOnlyHint": true }
+        }),
+        json!({
+            "name": "list_versions",
+            "title": "List versions",
+            "description": "List snapshot history for an asset, newest first.",
+            "inputSchema": {
+                "type": "object",
+                "properties": asset_ref,
+                "anyOf": [{ "required": ["path"] }, { "required": ["name"] }],
+                "additionalProperties": false
+            },
+            "annotations": { "readOnlyHint": true }
+        }),
+        json!({
+            "name": "diff_version",
+            "title": "Diff version",
+            "description": "Show a unified diff between a snapshot and the working tree, or between two snapshots.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "kind": kind,
+                    "name": { "type": "string" },
+                    "from": { "type": "integer", "minimum": 1 },
+                    "to": { "type": "integer", "minimum": 1 }
+                },
+                "anyOf": [{ "required": ["path"] }, { "required": ["name"] }],
+                "additionalProperties": false
+            },
+            "annotations": { "readOnlyHint": true }
+        }),
+        json!({
+            "name": "restore_version",
+            "title": "Restore version",
+            "description": "Restore an asset from a snapshot. The current state is snapshotted and moved to the trash first.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "kind": kind,
+                    "name": { "type": "string" },
+                    "version": { "type": "integer", "minimum": 1 }
+                },
+                "anyOf": [{ "required": ["path"] }, { "required": ["name"] }],
+                "required": ["version"],
+                "additionalProperties": false
+            },
+            "annotations": { "destructiveHint": true, "idempotentHint": true }
+        }),
+        json!({
+            "name": "export_asset",
+            "title": "Export asset",
+            "description": "Export an asset as a zip archive or directory inside a configured source or the Arsenal exports directory.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "kind": kind,
+                    "name": { "type": "string" },
+                    "dest": { "type": "string", "description": "Destination directory or file" },
+                    "format": { "type": "string", "enum": ["zip", "dir"], "default": "zip" },
+                    "force": { "type": "boolean", "default": false }
+                },
+                "anyOf": [{ "required": ["path"] }, { "required": ["name"] }],
+                "required": ["dest"],
+                "additionalProperties": false
+            },
+            "annotations": { "destructiveHint": true, "idempotentHint": false }
+        }),
+        json!({
+            "name": "import_asset",
+            "title": "Import asset",
+            "description": "Import skills or flat assets from a directory, Markdown file, or zip in a configured source or the Arsenal exports directory.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Source directory, Markdown file, or zip" },
+                    "kind": kind,
+                    "dest": { "type": "string", "description": "Configured source root; defaults to the first source for the kind" },
+                    "on_conflict": { "type": "string", "enum": ["skip", "overwrite", "rename"], "default": "skip" },
+                    "dry_run": { "type": "boolean", "default": false },
+                    "allow_invalid": { "type": "boolean", "default": false }
+                },
+                "required": ["path"],
+                "additionalProperties": false
+            },
+            "annotations": { "destructiveHint": true, "idempotentHint": false }
+        }),
+        json!({
+            "name": "test_asset",
+            "title": "Test asset",
+            "description": "Run an asset as a system prompt against an OpenAI-compatible model and record tokens, latency, and TTFT.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "kind": kind,
+                    "name": { "type": "string" },
+                    "model": { "type": "string", "description": "Defaults to [ai].model" },
+                    "message": { "type": "string" },
+                    "arguments": {
+                        "type": "object",
+                        "additionalProperties": { "type": "string" },
+                        "description": "Values for $PLACEHOLDER names"
+                    }
+                },
+                "anyOf": [{ "required": ["path"] }, { "required": ["name"] }],
+                "required": ["message"],
+                "additionalProperties": false
+            },
+            "annotations": { "destructiveHint": false, "openWorldHint": true }
+        }),
+        json!({
+            "name": "list_test_runs",
+            "title": "List test runs",
+            "description": "List recorded test runs for an asset, newest first.",
+            "inputSchema": {
+                "type": "object",
+                "properties": asset_ref,
+                "anyOf": [{ "required": ["path"] }, { "required": ["name"] }],
+                "additionalProperties": false
+            },
+            "annotations": { "readOnlyHint": true }
+        }),
+        json!({
+            "name": "list_sources",
+            "title": "List sources",
+            "description": "List the configured source roots, their kinds, and whether they exist.",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false
+            },
+            "annotations": { "readOnlyHint": true }
+        }),
+        json!({
+            "name": "server_health",
+            "title": "Server health",
+            "description": "Report server health: version, protocol, config path, source existence, per-source and per-kind asset counts, and scan warnings.",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false
+            },
+            "annotations": { "readOnlyHint": true }
+        }),
+    ]
+}
+
+fn optional_kind(args: &Value) -> std::result::Result<Option<Kind>, ToolError> {
+    match args.get("kind") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(value)) => Kind::parse_loose(value).map(Some).ok_or_else(|| {
+            ToolError::invalid(format!(
+                "unknown kind `{value}` (skill, agent, command, rule, snippet)"
+            ))
+        }),
+        Some(_) => Err(ToolError::invalid("`kind` must be a string")),
+    }
+}
+
+fn required_kind(args: &Value) -> std::result::Result<Kind, ToolError> {
+    optional_kind(args)?.ok_or_else(|| ToolError::invalid("`kind` is required"))
+}
+
+fn optional_str(args: &Value, key: &str) -> std::result::Result<Option<String>, ToolError> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(value)) if value.trim().is_empty() => Ok(None),
+        Some(Value::String(value)) => Ok(Some(value.clone())),
+        Some(_) => Err(ToolError::invalid(format!("`{key}` must be a string"))),
+    }
+}
+
+fn required_str(args: &Value, key: &str) -> std::result::Result<String, ToolError> {
+    optional_str(args, key)?.ok_or_else(|| ToolError::invalid(format!("`{key}` is required")))
+}
+
+fn required_text(args: &Value, key: &str) -> std::result::Result<String, ToolError> {
+    args.get(key)
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .ok_or_else(|| ToolError::invalid(format!("`{key}` is required and must be a string")))
+}
+
+fn optional_bool(args: &Value, key: &str) -> std::result::Result<Option<bool>, ToolError> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Bool(value)) => Ok(Some(*value)),
+        Some(_) => Err(ToolError::invalid(format!("`{key}` must be a boolean"))),
+    }
+}
+
+fn optional_usize(args: &Value, key: &str) -> std::result::Result<Option<usize>, ToolError> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => value
+            .as_u64()
+            .map(|value| Some(value as usize))
+            .ok_or_else(|| ToolError::invalid(format!("`{key}` must be a non-negative integer"))),
+    }
+}
+
+fn optional_u32(args: &Value, key: &str) -> std::result::Result<Option<u32>, ToolError> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => value
+            .as_u64()
+            .and_then(|value| u32::try_from(value).ok())
+            .map(Some)
+            .ok_or_else(|| ToolError::invalid(format!("`{key}` must be a positive integer"))),
+    }
+}
+
+fn required_u32(args: &Value, key: &str) -> std::result::Result<u32, ToolError> {
+    optional_u32(args, key)?.ok_or_else(|| ToolError::invalid(format!("`{key}` is required")))
+}
+
+fn data_root(name: &str) -> PathBuf {
+    config::data_dir().join(name)
+}
+fn mcp_install_url_allowed(url: &str) -> bool {
+    let url = url.trim();
+    let lower = url.to_ascii_lowercase();
+    if lower.starts_with("file://") {
+        return false;
+    }
+    let host = if let Some((_, rest)) = url.split_once("://") {
+        rest.split(['/', ':']).next().unwrap_or("")
+    } else if let Some(rest) = url.strip_prefix("git@") {
+        rest.split(':').next().unwrap_or("")
+    } else {
+        return false;
+    };
+    let host = host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if host.is_empty()
+        || host == "localhost"
+        || host == "::1"
+        || host == "0.0.0.0"
+        || host.starts_with("127.")
+        || host.starts_with("10.")
+        || host.starts_with("192.168.")
+        || host.starts_with("169.254.")
+        || host.ends_with(".local")
+    {
+        return false;
+    }
+    if let Some(rest) = host.strip_prefix("172.")
+        && let Some(octet) = rest
+            .split('.')
+            .next()
+            .and_then(|value| value.parse::<u8>().ok())
+        && (16..=31).contains(&octet)
+    {
+        return false;
+    }
+    true
+}
+
+fn read_text_limited(path: &Path) -> std::result::Result<String, ToolError> {
+    let metadata =
+        fs::metadata(path).map_err(|error| format!("reading {}: {error}", path.display()))?;
+    if metadata.len() > MAX_READ_BYTES {
+        return Err(ToolError::Failed(format!(
+            "asset is larger than {MAX_READ_BYTES} bytes"
+        )));
+    }
+    fs::read_to_string(path)
+        .map_err(|error| ToolError::Failed(format!("reading {}: {error}", path.display())))
+}
+
+fn lock_named(name: &str) -> std::result::Result<std::fs::File, String> {
+    let directory = data_root("locks");
+    fs::create_dir_all(&directory)
+        .map_err(|error| format!("creating {}: {error}", directory.display()))?;
+    let lock_path = directory.join(format!("{name}.lock"));
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .map_err(|error| format!("opening {}: {error}", lock_path.display()))?;
+    fs2::FileExt::lock_exclusive(&file)
+        .map_err(|error| format!("locking {}: {error}", lock_path.display()))?;
+    Ok(file)
+}
+
+fn lock_asset(path: &Path) -> std::result::Result<std::fs::File, String> {
+    let name = format!(
+        "{:016x}",
+        asset::fingerprint_bytes(path.to_string_lossy().as_bytes())
+    );
+    lock_named(&name)
+}
+
+fn resolve_asset<'a>(
+    assets: &'a [Asset],
+    args: &Value,
+) -> std::result::Result<&'a Asset, ToolError> {
+    let kind = optional_kind(args)?;
+    let name = optional_str(args, "name")?;
+    let path = optional_str(args, "path")?;
+    if name.is_none() && path.is_none() {
+        return Err(ToolError::invalid("provide `path` or `name`"));
+    }
+    let target = path
+        .as_deref()
+        .map(|path| canonical(&config::literal_path(path)));
+
+    let matches: Vec<&Asset> = assets
+        .iter()
+        .filter(|asset| {
+            if let Some(kind) = kind
+                && asset.kind != kind
+            {
+                return false;
+            }
+            if let Some(target) = &target {
+                let file = canonical(&asset.path) == *target;
+                let directory = asset.kind == Kind::Skill
+                    && asset
+                        .path
+                        .parent()
+                        .is_some_and(|parent| canonical(parent) == *target);
+                if !file && !directory {
+                    return false;
+                }
+            }
+            if let Some(name) = &name
+                && !asset.name.eq_ignore_ascii_case(name)
+            {
+                return false;
+            }
+            true
+        })
+        .collect();
+
+    match matches.as_slice() {
+        [] => Err(ToolError::invalid("no asset matches; call list_assets")),
+        [asset] => Ok(asset),
+        many => {
+            let listing = many
+                .iter()
+                .map(|asset| {
+                    format!(
+                        "  {} {} ({})",
+                        asset.kind.as_str(),
+                        asset.name,
+                        asset.path.display()
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            Err(ToolError::invalid(format!(
+                "multiple assets match; narrow with kind, name, or path:\n{listing}"
+            )))
+        }
+    }
+}
+
+fn removal_target(asset: &Asset) -> PathBuf {
+    if asset.kind == Kind::Skill
+        && asset
+            .path
+            .file_name()
+            .is_some_and(|name| name == "SKILL.md")
+        && let Some(parent) = asset.path.parent()
+        && canonical(parent) != canonical(&config::expand_path(&asset.source))
+    {
+        return parent.to_path_buf();
+    }
+    asset.path.clone()
+}
+
+fn skill_files(directory: &Path) -> Vec<Value> {
+    WalkDir::new(directory)
+        .max_depth(12)
+        .into_iter()
+        .filter_entry(|entry| {
+            let name = entry.file_name().to_string_lossy();
+            let hidden = entry.depth() > 0 && name.starts_with('.');
+            !hidden && name != ".git"
+        })
+        .filter_map(|entry| entry.ok())
+        .filter(|entry| entry.file_type().is_file())
+        .take(MAX_SKILL_FILES)
+        .map(|entry| {
+            let relative = entry.path().strip_prefix(directory).unwrap_or(entry.path());
+            json!({
+                "path": relative.to_string_lossy(),
+                "size": entry.metadata().map(|meta| meta.len()).ok()
+            })
+        })
+        .collect()
+}
+
+fn canonical(path: &Path) -> PathBuf {
+    fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+fn normalized_path(path: &Path) -> PathBuf {
+    let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    if absolute.exists() {
+        return canonical(&absolute);
+    }
+    let parent = absolute
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    canonical(parent).join(
+        absolute
+            .file_name()
+            .unwrap_or_else(|| std::ffi::OsStr::new("")),
+    )
+}
+
+fn file_uri(path: &Path) -> String {
+    let text = path.to_string_lossy().replace('\\', "/");
+    let text = if text.starts_with('/') {
+        text
+    } else {
+        format!("/{text}")
+    };
+    let mut uri = String::from("file://");
+    for byte in text.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'-' | b'_' | b'.' | b'~' | b':') {
+            uri.push(char::from(byte));
+        } else {
+            uri.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    uri
+}
+
+fn path_from_file_uri(uri: &str) -> Option<PathBuf> {
+    let rest = uri.strip_prefix("file://")?;
+    let mut bytes = Vec::with_capacity(rest.len());
+    let mut iter = rest.bytes();
+    while let Some(byte) = iter.next() {
+        if byte == b'%' {
+            let pair = [iter.next()?, iter.next()?];
+            let pair = std::str::from_utf8(&pair).ok()?;
+            bytes.push(u8::from_str_radix(pair, 16).ok()?);
+        } else {
+            bytes.push(byte);
+        }
+    }
+    let text = String::from_utf8(bytes).ok()?;
+    #[cfg(windows)]
+    let text = text.trim_start_matches('/').to_string();
+    Some(PathBuf::from(text))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn server(root: &Path) -> Server {
+        let mut cfg = Config {
+            sources: vec![Source::new(Kind::Skill, root.to_string_lossy())],
+            ..Config::default()
+        };
+        cfg.behavior.trash = false;
+        Server::new(cfg, root.join("config.toml"))
+    }
+
+    fn call(server: &mut Server, name: &str, arguments: Value) -> Value {
+        let response = server
+            .handle(&json!({
+                "jsonrpc": "2.0",
+                "id": 7,
+                "method": "tools/call",
+                "params": { "name": name, "arguments": arguments }
+            }))
+            .expect("response");
+        assert!(response.get("error").is_none(), "{response}");
+        let result = &response["result"];
+        assert_eq!(result["isError"], false, "{result}");
+        serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap()
+    }
+
+    #[test]
+    fn initializes_with_latest_protocol() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut server = server(directory.path());
+        let response = server
+            .handle(&json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": { "protocolVersion": "2025-11-25" }
+            }))
+            .unwrap();
+        assert_eq!(response["result"]["protocolVersion"], "2025-11-25");
+        assert_eq!(response["result"]["serverInfo"]["name"], "arsenal");
+        assert!(response["result"]["capabilities"]["tools"].is_object());
+    }
+
+    #[test]
+    fn creates_reads_writes_lists_and_deletes_a_skill() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut server = server(directory.path());
+
+        let created = call(
+            &mut server,
+            "create_asset",
+            json!({ "kind": "skill", "name": "Deploy Service", "description": "Deploy safely" }),
+        );
+        assert_eq!(created["created"], true);
+        let path = created["path"].as_str().unwrap().to_string();
+        assert!(Path::new(&path).is_file());
+
+        let read = call(&mut server, "read_asset", json!({ "path": path }));
+        assert_eq!(read["asset"]["kind"], "skill");
+        assert!(read["content"].as_str().unwrap().contains("Deploy safely"));
+        assert!(!read["files"].as_array().unwrap().is_empty());
+
+        let listing = call(&mut server, "list_assets", json!({ "query": "deploy" }));
+        assert_eq!(listing["total"], 1);
+
+        let updated = "---\nname: deploy-service\ndescription: Updated\n---\n\n# Updated\n";
+        let written = call(
+            &mut server,
+            "write_asset",
+            json!({ "path": path, "content": updated }),
+        );
+        assert_eq!(written["updated"], true);
+        let reread = call(
+            &mut server,
+            "read_asset",
+            json!({ "name": "deploy-service" }),
+        );
+        assert_eq!(reread["content"], updated);
+
+        let deleted = call(
+            &mut server,
+            "delete_asset",
+            json!({ "path": path, "purge": true }),
+        );
+        assert_eq!(deleted["deleted"], true);
+        assert!(!Path::new(directory.path()).join("deploy-service").exists());
+    }
+
+    #[test]
+    fn install_url_policy_blocks_local_and_private_hosts() {
+        assert!(mcp_install_url_allowed("https://github.com/owner/repo"));
+        assert!(mcp_install_url_allowed("git@github.com:owner/repo.git"));
+        assert!(!mcp_install_url_allowed("file:///tmp/repo"));
+        assert!(!mcp_install_url_allowed("http://127.0.0.1:8080/x.git"));
+        assert!(!mcp_install_url_allowed("https://192.168.1.2/repo"));
+        assert!(!mcp_install_url_allowed("https://[::1]/repo"));
+        assert!(!mcp_install_url_allowed("https://printer.local/repo"));
+    }
+
+    #[test]
+    fn classifies_invalid_tools_and_arguments_as_protocol_errors() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut server = server(directory.path());
+
+        let unknown = server
+            .handle(&json!({
+                "jsonrpc": "2.0",
+                "id": 20,
+                "method": "tools/call",
+                "params": { "name": "no_such_tool", "arguments": {} }
+            }))
+            .unwrap();
+        assert_eq!(unknown["error"]["code"], -32602);
+
+        let invalid = server
+            .handle(&json!({
+                "jsonrpc": "2.0",
+                "id": 21,
+                "method": "tools/call",
+                "params": {
+                    "name": "list_assets",
+                    "arguments": { "limit": "many" }
+                }
+            }))
+            .unwrap();
+        assert_eq!(invalid["result"]["isError"], true);
+        assert!(
+            invalid["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("limit")
+        );
+
+        let old = server
+            .handle(&json!({
+                "jsonrpc": "2.0",
+                "id": 22,
+                "method": "initialize",
+                "params": { "protocolVersion": "2025-03-26" }
+            }))
+            .unwrap();
+        assert_eq!(old["result"]["protocolVersion"], "2025-03-26");
+        let old_invalid = server
+            .handle(&json!({
+                "jsonrpc": "2.0",
+                "id": 23,
+                "method": "tools/call",
+                "params": {
+                    "name": "list_assets",
+                    "arguments": { "limit": "many" }
+                }
+            }))
+            .unwrap();
+        assert_eq!(old_invalid["error"]["code"], -32602);
+        let old_batch = server
+            .handle(&json!([{"jsonrpc":"2.0","id":24,"method":"ping"}]))
+            .unwrap();
+        assert!(old_batch.is_array());
+
+        let batch = server
+            .handle(&json!({
+                "jsonrpc": "2.0",
+                "id": 25,
+                "method": "initialize",
+                "params": { "protocolVersion": "2025-11-25" }
+            }))
+            .unwrap();
+        assert_eq!(batch["result"]["protocolVersion"], "2025-11-25");
+        let batch = server.handle(&json!([])).unwrap();
+        assert_eq!(batch["error"]["code"], -32600);
+
+        let methodless = server.handle(&json!({})).unwrap();
+        assert_eq!(methodless["error"]["code"], -32600);
+        assert_eq!(methodless["id"], Value::Null);
+    }
+
+    #[test]
+    fn rejects_paths_outside_configured_sources() {
+        let directory = tempfile::tempdir().unwrap();
+        let outside = directory.path().join("outside.md");
+        fs::write(&outside, "---\nname: outside\n---\n").unwrap();
+        let mut server = server(&directory.path().join("skills"));
+
+        let response = server
+            .handle(&json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "write_asset",
+                    "arguments": { "path": outside, "content": "changed" }
+                }
+            }))
+            .unwrap();
+        assert_eq!(response["result"]["isError"], true);
+        assert!(
+            response["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("no asset matches")
+        );
+        assert_eq!(
+            fs::read_to_string(&outside).unwrap(),
+            "---\nname: outside\n---\n"
+        );
+    }
+
+    #[test]
+    fn exposes_assets_as_resources() {
+        let directory = tempfile::tempdir().unwrap();
+        fs::write(
+            directory.path().join("review.md"),
+            "---\nname: review\ndescription: Review code\n---\n\nBody\n",
+        )
+        .unwrap();
+        let mut server = server(directory.path());
+
+        let listed = server
+            .handle(&json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "resources/list"
+            }))
+            .unwrap();
+        let uri = listed["result"]["resources"][0]["uri"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(uri.starts_with("file://"));
+
+        let read = server
+            .handle(&json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "resources/read",
+                "params": { "uri": uri }
+            }))
+            .unwrap();
+        assert!(
+            read["result"]["contents"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("Review code")
+        );
+    }
+
+    #[test]
+    fn ping_and_health_tool_are_available() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut server = server(directory.path());
+
+        let pong = server
+            .handle(&json!({ "jsonrpc": "2.0", "id": 8, "method": "ping" }))
+            .unwrap();
+        assert_eq!(pong["result"], json!({}));
+
+        let tools = server
+            .handle(&json!({ "jsonrpc": "2.0", "id": 9, "method": "tools/list" }))
+            .unwrap();
+        let names: Vec<&str> = tools["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|tool| tool["name"].as_str())
+            .collect();
+        assert!(names.contains(&"server_health"));
+
+        let health = call(&mut server, "server_health", json!({}));
+        assert_eq!(health["status"], "ok");
+        assert_eq!(health["healthy"], true);
+        assert_eq!(health["sources_active"], 1);
+        assert_eq!(health["assets"]["skill"], 0);
+    }
+
+    #[test]
+    fn health_is_unhealthy_without_source_directories() {
+        let cfg = Config {
+            sources: Vec::new(),
+            ..Config::default()
+        };
+        let (value, healthy) = health_value(&cfg, Path::new("/tmp/config.toml"));
+        assert!(!healthy);
+        assert_eq!(value["status"], "unhealthy");
+        assert_eq!(value["sources_total"], 0);
+    }
+
+    #[test]
+    fn unknown_methods_and_notifications() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut server = server(directory.path());
+        let response = server
+            .handle(&json!({ "jsonrpc": "2.0", "id": 5, "method": "nope" }))
+            .unwrap();
+        assert_eq!(response["error"]["code"], -32601);
+        assert!(
+            server
+                .handle(&json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }))
+                .is_none()
+        );
+    }
+}

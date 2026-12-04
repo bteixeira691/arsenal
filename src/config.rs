@@ -21,6 +21,9 @@ pub struct Config {
     pub layout: LayoutCfg,
     pub search: SearchCfg,
     pub behavior: Behavior,
+    pub lint: LintCfg,
+    pub history: HistoryCfg,
+    pub ai: AiCfg,
     pub theme: ThemeSpec,
     pub keys: BTreeMap<String, String>,
     pub sources: Vec<Source>,
@@ -33,6 +36,9 @@ impl Default for Config {
             layout: LayoutCfg::default(),
             search: SearchCfg::default(),
             behavior: Behavior::default(),
+            lint: LintCfg::default(),
+            history: HistoryCfg::default(),
+            ai: AiCfg::default(),
             theme: ThemeSpec::default(),
             keys: crate::keys::default_map(),
             sources: default_sources(),
@@ -65,6 +71,28 @@ impl Config {
 
         self.layout.list_width = self.layout.list_width.clamp(20, 70);
         self.behavior.scan_depth = self.behavior.scan_depth.clamp(1, 12);
+
+        self.lint.max_name = self.lint.max_name.clamp(1, 200);
+        self.lint.max_description = self.lint.max_description.clamp(1, 10_000);
+        self.lint.min_body = self.lint.min_body.clamp(0, 10_000);
+        self.history.max_versions = self.history.max_versions.clamp(1, 1_000);
+        self.history.max_age_days = self.history.max_age_days.min(36_500);
+        self.history.max_file_bytes = self.history.max_file_bytes.max(1024);
+        self.ai.timeout_seconds = self.ai.timeout_seconds.clamp(1, 600);
+        self.ai.resource_inline_threshold = self.ai.resource_inline_threshold.clamp(10, 10_000);
+        self.ai.preview_lines = self.ai.preview_lines.clamp(1, 500);
+        self.ai.base_url = self.ai.base_url.trim().trim_end_matches('/').to_string();
+        if self.ai.base_url.is_empty() {
+            self.ai.base_url = AiCfg::default().base_url;
+        }
+        self.ai.model = self.ai.model.trim().to_string();
+        if self.ai.model.is_empty() {
+            self.ai.model = AiCfg::default().model;
+        }
+        self.ai.api_key_env = self.ai.api_key_env.trim().to_string();
+        if self.ai.api_key_env.is_empty() {
+            self.ai.api_key_env = AiCfg::default().api_key_env;
+        }
 
         self.theme.preset = self.theme.preset.trim().to_ascii_lowercase();
         if !["dark", "light", "mono"].contains(&self.theme.preset.as_str()) {
@@ -413,6 +441,87 @@ pub fn parse_color(input: &str) -> Option<Color> {
         }
     };
     Some(named)
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LintCfg {
+    /// Maximum `name` length; longer values are errors.
+    pub max_name: usize,
+    /// Maximum `description` length; longer values are errors.
+    pub max_description: usize,
+    /// Bodies shorter than this produce a warning.
+    pub min_body: usize,
+    /// Words that must not appear in a skill/agent/snippet name.
+    pub reserved: Vec<String>,
+}
+
+impl Default for LintCfg {
+    fn default() -> Self {
+        LintCfg {
+            max_name: 64,
+            max_description: 1024,
+            min_body: 40,
+            reserved: Vec::new(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HistoryCfg {
+    /// Snapshot assets before every write and delete.
+    pub enabled: bool,
+    /// Maximum retained versions per asset.
+    pub max_versions: usize,
+    /// Drop versions older than this many days (0 keeps them forever).
+    pub max_age_days: u64,
+    /// Skip files larger than this from snapshots.
+    pub max_file_bytes: u64,
+}
+
+impl Default for HistoryCfg {
+    fn default() -> Self {
+        HistoryCfg {
+            enabled: true,
+            max_versions: 50,
+            max_age_days: 180,
+            max_file_bytes: 25 * 1024 * 1024,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AiCfg {
+    /// OpenAI-compatible API root, without `/chat/completions`.
+    pub base_url: String,
+    /// Default model identifier.
+    pub model: String,
+    /// Environment variable holding the API key.
+    pub api_key_env: String,
+    pub timeout_seconds: u64,
+    pub max_tokens: Option<u32>,
+    pub temperature: Option<f32>,
+    /// Inline reference files up to this many lines.
+    pub resource_inline_threshold: usize,
+    /// Preview lines for larger unreferenced reference files.
+    pub preview_lines: usize,
+}
+
+impl Default for AiCfg {
+    fn default() -> Self {
+        AiCfg {
+            base_url: "https://openrouter.ai/api/v1".into(),
+            model: "anthropic/claude-sonnet-4".into(),
+            api_key_env: "ARSENAL_AI_API_KEY".into(),
+            timeout_seconds: 120,
+            max_tokens: None,
+            temperature: None,
+            resource_inline_threshold: 100,
+            preview_lines: 20,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -783,9 +892,34 @@ pub fn expand_path(input: &str) -> PathBuf {
     PathBuf::from(out)
 }
 
+/// Expand only a leading `~`; leave `$VAR` literal. MCP client paths use this
+/// so callers cannot expand server process secrets into errors or result paths.
+pub fn literal_path(input: &str) -> PathBuf {
+    let text = input.trim();
+    if text == "~" {
+        return home_dir();
+    }
+    if let Some(rest) = text.strip_prefix("~/") {
+        return home_dir().join(rest);
+    }
+    PathBuf::from(text)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn literal_paths_do_not_expand_environment_variables() {
+        assert_eq!(
+            literal_path("$ARSENAL_TEST_SECRET"),
+            std::path::PathBuf::from("$ARSENAL_TEST_SECRET")
+        );
+        assert_eq!(
+            literal_path("${ARSENAL_TEST_SECRET}/x"),
+            std::path::PathBuf::from("${ARSENAL_TEST_SECRET}/x")
+        );
+    }
 
     #[test]
     fn default_config_roundtrips_through_toml() {

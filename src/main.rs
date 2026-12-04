@@ -1,20 +1,27 @@
 //! Arsenal — a terminal UI for agent skills, agents, commands, and rules.
 
+mod ai;
 mod app;
 mod asset;
 mod config;
 mod editor;
+mod history;
 mod install;
 mod integrations;
 mod keys;
+mod lint;
+mod mcp;
+mod prompt;
+mod runs;
 mod search;
+mod transfer;
 mod ui;
 
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use base64::Engine;
@@ -93,6 +100,11 @@ enum Command {
         #[arg(long)]
         force: bool,
     },
+    /// Serve assets to an AI agent over the Model Context Protocol (stdio)
+    Mcp {
+        #[command(subcommand)]
+        action: Option<McpAction>,
+    },
     /// Remove an installed asset (moves it to trash by default)
     Remove {
         /// Asset name or path; omit to choose interactively
@@ -103,6 +115,130 @@ enum Command {
         /// Permanently delete instead of moving to trash
         #[arg(long)]
         purge: bool,
+    },
+    /// Validate assets against their kind's conventions
+    Lint {
+        /// Asset name, path, or fuzzy query (omit to validate all)
+        query: Option<String>,
+        /// Restrict to one kind: skill, agent, command, rule, snippet
+        #[arg(long, value_name = "KIND")]
+        kind: Option<String>,
+        /// Emit JSON lines
+        #[arg(long)]
+        json: bool,
+        /// Treat warnings as failures
+        #[arg(long)]
+        strict: bool,
+    },
+    /// Show snapshot history for an asset
+    History {
+        /// Asset name or path
+        asset: String,
+        /// Restrict to one kind
+        #[arg(long, value_name = "KIND")]
+        kind: Option<String>,
+        /// Emit JSON lines
+        #[arg(long)]
+        json: bool,
+    },
+    /// Diff a snapshot against the working tree or another snapshot
+    Diff {
+        /// Asset name or path
+        asset: String,
+        /// Restrict to one kind
+        #[arg(long, value_name = "KIND")]
+        kind: Option<String>,
+        /// Old version (default: newest snapshot)
+        #[arg(long, value_name = "N")]
+        from: Option<u32>,
+        /// New version (default: working tree)
+        #[arg(long, value_name = "N")]
+        to: Option<u32>,
+    },
+    /// Restore an asset from a snapshot
+    Restore {
+        /// Asset name or path
+        asset: String,
+        /// Restrict to one kind
+        #[arg(long, value_name = "KIND")]
+        kind: Option<String>,
+        /// Version number to restore
+        #[arg(long, value_name = "N")]
+        version: u32,
+    },
+    /// Export an asset as a zip archive or directory
+    Export {
+        /// Asset name or path
+        asset: String,
+        /// Restrict to one kind
+        #[arg(long, value_name = "KIND")]
+        kind: Option<String>,
+        /// Destination directory or file (default: current directory)
+        #[arg(long, value_name = "PATH")]
+        to: Option<PathBuf>,
+        /// Output format: zip or dir
+        #[arg(long, value_name = "FORMAT", default_value = "zip")]
+        format: String,
+        /// Replace an existing destination
+        #[arg(long)]
+        force: bool,
+    },
+    /// Import skills or flat assets from a directory, Markdown file, or zip
+    Import {
+        /// Source directory, Markdown file, or zip
+        path: PathBuf,
+        /// Asset kind: skill, agent, command, rule, snippet
+        #[arg(long, value_name = "KIND", default_value = "skill")]
+        kind: String,
+        /// Destination root (default: first configured source for the kind)
+        #[arg(long, value_name = "PATH")]
+        dest: Option<PathBuf>,
+        /// Conflict policy: skip, overwrite, rename
+        #[arg(long, value_name = "POLICY", default_value = "skip")]
+        on_conflict: String,
+        /// Report what would happen without writing
+        #[arg(long)]
+        dry_run: bool,
+        /// Import even when lint reports errors
+        #[arg(long)]
+        allow_invalid: bool,
+        /// Emit JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Run a skill against an OpenAI-compatible model and record telemetry
+    Test {
+        /// Asset name or path
+        asset: String,
+        /// Restrict to one kind
+        #[arg(long, value_name = "KIND")]
+        kind: Option<String>,
+        /// Model identifier (default: [ai].model)
+        #[arg(long)]
+        model: Option<String>,
+        /// User message for the test
+        #[arg(long)]
+        message: String,
+        /// Placeholder value, e.g. --arg ARGUMENTS=tests
+        #[arg(long = "arg", value_name = "KEY=VALUE")]
+        args: Vec<String>,
+        /// Emit one JSON object instead of text
+        #[arg(long)]
+        json: bool,
+        /// Do not print streamed chunks
+        #[arg(long)]
+        no_stream: bool,
+    },
+    /// List recorded test runs for an asset
+    Runs {
+        /// Asset name or path
+        asset: String,
+        /// Restrict to one kind
+        #[arg(long, value_name = "KIND")]
+        kind: Option<String>,
+        /// Emit JSON lines
+        #[arg(long)]
+        json: bool,
     },
     /// Uninstall Arsenal itself
     Uninstall,
@@ -147,6 +283,16 @@ enum SourcesAction {
         /// Restrict removal to one kind
         #[arg(long, value_name = "KIND")]
         kind: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum McpAction {
+    /// Check configuration and source roots without starting the server
+    Health {
+        /// Emit JSON for scripting
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -267,6 +413,133 @@ fn run(cli: Cli) -> Result<()> {
             };
             remove_asset(&cfg, asset.as_deref(), kind, purge)
         }
+        Some(Command::Lint {
+            query,
+            kind,
+            json,
+            strict,
+        }) => {
+            let (cfg, warnings) = load_config(&config_path, &cli.roots)?;
+            for warning in warnings {
+                eprintln!("warning: {warning}");
+            }
+            lint_command(&cfg, query.as_deref(), parse_kind(kind)?, json, strict)
+        }
+        Some(Command::History { asset, kind, json }) => {
+            let (cfg, warnings) = load_config(&config_path, &cli.roots)?;
+            for warning in warnings {
+                eprintln!("warning: {warning}");
+            }
+            history_command(&cfg, &asset, parse_kind(kind)?, json)
+        }
+        Some(Command::Diff {
+            asset,
+            kind,
+            from,
+            to,
+        }) => {
+            let (cfg, warnings) = load_config(&config_path, &cli.roots)?;
+            for warning in warnings {
+                eprintln!("warning: {warning}");
+            }
+            diff_command(&cfg, &asset, parse_kind(kind)?, from, to)
+        }
+        Some(Command::Restore {
+            asset,
+            kind,
+            version,
+        }) => {
+            let (cfg, warnings) = load_config(&config_path, &cli.roots)?;
+            for warning in warnings {
+                eprintln!("warning: {warning}");
+            }
+            restore_command(&cfg, &asset, parse_kind(kind)?, version)
+        }
+        Some(Command::Export {
+            asset,
+            kind,
+            to,
+            format,
+            force,
+        }) => {
+            let (cfg, warnings) = load_config(&config_path, &cli.roots)?;
+            for warning in warnings {
+                eprintln!("warning: {warning}");
+            }
+            export_command(&cfg, &asset, parse_kind(kind)?, to, &format, force)
+        }
+        Some(Command::Import {
+            path,
+            kind,
+            dest,
+            on_conflict,
+            dry_run,
+            allow_invalid,
+            json,
+        }) => {
+            let (cfg, warnings) = load_config(&config_path, &cli.roots)?;
+            for warning in warnings {
+                eprintln!("warning: {warning}");
+            }
+            let kind =
+                parse_kind(Some(kind))?.ok_or_else(|| anyhow::anyhow!("--kind is required"))?;
+            import_command(
+                &cfg,
+                &path,
+                kind,
+                dest,
+                &on_conflict,
+                dry_run,
+                allow_invalid,
+                json,
+            )
+        }
+        Some(Command::Test {
+            asset,
+            kind,
+            model,
+            message,
+            args,
+            json,
+            no_stream,
+        }) => {
+            let (cfg, warnings) = load_config(&config_path, &cli.roots)?;
+            for warning in warnings {
+                eprintln!("warning: {warning}");
+            }
+            test_command(
+                &cfg,
+                &asset,
+                parse_kind(kind)?,
+                model.as_deref(),
+                &message,
+                &args,
+                json,
+                no_stream,
+            )
+        }
+        Some(Command::Runs { asset, kind, json }) => {
+            let (cfg, warnings) = load_config(&config_path, &cli.roots)?;
+            for warning in warnings {
+                eprintln!("warning: {warning}");
+            }
+            runs_command(&cfg, &asset, parse_kind(kind)?, json)
+        }
+        Some(Command::Mcp { action }) => {
+            let (cfg, warnings) = load_config(&config_path, &cli.roots)?;
+            for warning in warnings {
+                eprintln!("warning: {warning}");
+            }
+            match action {
+                Some(McpAction::Health { json }) => {
+                    if !mcp::health(&cfg, &config_path, json)? {
+                        std::process::exit(1);
+                    }
+                    Ok(())
+                }
+                None => mcp::serve(cfg, config_path),
+            }
+        }
         Some(Command::Uninstall) => uninstall_self(),
         None => {
             let (cfg, warnings) = load_config(&config_path, &cli.roots)?;
@@ -318,6 +591,526 @@ fn integrations_command(json: bool) -> Result<()> {
             if root.exists { "ok" } else { "missing" },
             compact_home(&root.path)
         );
+    }
+    Ok(())
+}
+
+fn parse_kind(value: Option<String>) -> Result<Option<Kind>> {
+    match value {
+        Some(value) => Kind::parse_loose(&value).map(Some).ok_or_else(|| {
+            anyhow::anyhow!("unknown kind `{value}` (skill, agent, command, rule, snippet)")
+        }),
+        None => Ok(None),
+    }
+}
+
+fn history_root() -> PathBuf {
+    config::data_dir().join("history")
+}
+
+fn runs_root() -> PathBuf {
+    config::data_dir().join("runs")
+}
+
+fn trash_root() -> PathBuf {
+    config::data_dir().join("trash")
+}
+
+fn resolve_asset(cfg: &Config, query: &str, kind: Option<Kind>) -> Result<Asset> {
+    let report = asset::scan(&cfg.sources, &cfg.behavior);
+    for warning in &report.warnings {
+        eprintln!("warning: {warning}");
+    }
+    let query = query.trim();
+    if query.is_empty() {
+        anyhow::bail!("asset name or path is required");
+    }
+    let target = config::expand_path(query);
+    let target_path = canonical_or(&target);
+    let mut exact: Vec<&Asset> = report
+        .assets
+        .iter()
+        .filter(|asset| kind.is_none_or(|kind| asset.kind == kind))
+        .filter(|asset| {
+            asset.name.eq_ignore_ascii_case(query)
+                || canonical_or(&asset.path) == target_path
+                || (asset.kind == Kind::Skill
+                    && asset
+                        .path
+                        .parent()
+                        .is_some_and(|parent| canonical_or(parent) == target_path))
+        })
+        .collect();
+    exact.sort_by(|left, right| {
+        left.kind
+            .cmp(&right.kind)
+            .then_with(|| left.name.cmp(&right.name))
+    });
+    if let [asset] = exact.as_slice() {
+        return Ok((*asset).clone());
+    }
+    if exact.len() > 1 {
+        anyhow::bail!("multiple assets match `{query}`; narrow with --kind");
+    }
+
+    let matcher = SkimMatcherV2::default();
+    let ids = search::select(&report.assets, kind, query, SortMode::Kind, false, &matcher);
+    match ids.as_slice() {
+        [] => anyhow::bail!("no asset matches `{query}`"),
+        [index] => Ok(report.assets[*index].clone()),
+        many => {
+            let listing = many
+                .iter()
+                .take(10)
+                .map(|index| {
+                    let asset = &report.assets[*index];
+                    format!("  {}  {}", asset.kind.as_str(), asset.name)
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            anyhow::bail!("multiple assets match `{query}`; narrow with --kind:\n{listing}")
+        }
+    }
+}
+
+fn lint_command(
+    cfg: &Config,
+    query: Option<&str>,
+    kind: Option<Kind>,
+    json: bool,
+    strict: bool,
+) -> Result<()> {
+    let report = asset::scan(&cfg.sources, &cfg.behavior);
+    for warning in &report.warnings {
+        eprintln!("warning: {warning}");
+    }
+    let indices: Vec<usize> =
+        if let Some(query) = query.map(str::trim).filter(|query| !query.is_empty()) {
+            let target = canonical_or(&config::expand_path(query));
+            let exact: Vec<usize> = report
+                .assets
+                .iter()
+                .enumerate()
+                .filter(|(_, asset)| kind.is_none_or(|kind| asset.kind == kind))
+                .filter(|(_, asset)| {
+                    asset.name.eq_ignore_ascii_case(query)
+                        || canonical_or(&asset.path) == target
+                        || (asset.kind == Kind::Skill
+                            && asset
+                                .path
+                                .parent()
+                                .is_some_and(|parent| canonical_or(parent) == target))
+                })
+                .map(|(index, _)| index)
+                .collect();
+            if exact.is_empty() {
+                let matcher = SkimMatcherV2::default();
+                search::select(&report.assets, kind, query, SortMode::Kind, false, &matcher)
+            } else {
+                exact
+            }
+        } else {
+            report
+                .assets
+                .iter()
+                .enumerate()
+                .filter(|(_, asset)| kind.is_none_or(|kind| asset.kind == kind))
+                .map(|(index, _)| index)
+                .collect()
+        };
+    let mut errors = 0usize;
+    let mut warnings = 0usize;
+    let mut reported = 0usize;
+    for index in indices {
+        let asset = &report.assets[index];
+        let linted = lint::lint(asset, &cfg.lint);
+        if linted.diagnostics.is_empty() {
+            continue;
+        }
+        reported += 1;
+        errors += linted.errors;
+        warnings += linted.warnings;
+        if json {
+            println!(
+                "{}",
+                serde_json::to_string(&serde_json::json!({
+                    "kind": asset.kind.as_str(),
+                    "name": asset.name,
+                    "path": asset.path.display().to_string(),
+                    "errors": linted.errors,
+                    "warnings": linted.warnings,
+                    "diagnostics": linted.diagnostics,
+                }))?
+            );
+        } else {
+            println!(
+                "{} {} — {}",
+                asset.kind.as_str(),
+                asset.name,
+                asset.path.display()
+            );
+            for diagnostic in &linted.diagnostics {
+                let label = match diagnostic.severity {
+                    lint::Severity::Error => "error",
+                    lint::Severity::Warning => "warning",
+                };
+                println!("  {label:<7} {}: {}", diagnostic.field, diagnostic.message);
+            }
+        }
+    }
+    if !json {
+        if reported == 0 {
+            println!("no lint issues");
+        } else {
+            println!("{reported} asset(s): {errors} error(s), {warnings} warning(s)");
+        }
+    }
+    if errors > 0 || (strict && warnings > 0) {
+        std::process::exit(1);
+    }
+    Ok(())
+}
+
+fn history_command(cfg: &Config, query: &str, kind: Option<Kind>, json: bool) -> Result<()> {
+    let asset = resolve_asset(cfg, query, kind)?;
+    let snapshots = history::list(&history_root(), &asset.path, asset.is_bundle())
+        .with_context(|| format!("reading history for {}", asset.path.display()))?;
+    if json {
+        for snapshot in &snapshots {
+            println!("{}", serde_json::to_string(snapshot)?);
+        }
+        return Ok(());
+    }
+    if snapshots.is_empty() {
+        println!("no history for {}", asset.path.display());
+        return Ok(());
+    }
+    for snapshot in &snapshots {
+        println!(
+            "v{:<4} {:<12} {:<28} {} file(s)",
+            snapshot.version,
+            history::format_at(snapshot.at),
+            snapshot.summary,
+            snapshot.files.len()
+        );
+    }
+    Ok(())
+}
+
+fn diff_command(
+    cfg: &Config,
+    query: &str,
+    kind: Option<Kind>,
+    from: Option<u32>,
+    to: Option<u32>,
+) -> Result<()> {
+    let asset = resolve_asset(cfg, query, kind)?;
+    let diff = history::diff(
+        &history_root(),
+        &asset.path,
+        asset.is_bundle(),
+        from,
+        to,
+        false,
+    )?;
+    print!("{diff}");
+    if !diff.ends_with('\n') {
+        println!();
+    }
+    Ok(())
+}
+
+fn restore_command(cfg: &Config, query: &str, kind: Option<Kind>, version: u32) -> Result<()> {
+    let asset = resolve_asset(cfg, query, kind)?;
+    let existed = asset.path.exists();
+    let snapshot = history::restore(
+        &history_root(),
+        &asset.path,
+        asset.is_bundle(),
+        version,
+        &cfg.history,
+        &config::data_dir(),
+    )?;
+    println!(
+        "restored {} {} to v{} ({} file(s))",
+        asset.kind.as_str(),
+        asset.name,
+        snapshot.version,
+        snapshot.files.len()
+    );
+    if existed {
+        println!("previous state was moved to {}", trash_root().display());
+    } else {
+        println!("recreated from snapshot; there was no previous working state");
+    }
+    Ok(())
+}
+
+fn export_command(
+    cfg: &Config,
+    query: &str,
+    kind: Option<Kind>,
+    to: Option<PathBuf>,
+    format: &str,
+    force: bool,
+) -> Result<()> {
+    let asset = resolve_asset(cfg, query, kind)?;
+    let format = transfer::Format::parse(format)
+        .ok_or_else(|| anyhow::anyhow!("unknown format `{format}` (zip or dir)"))?;
+    let destination =
+        to.unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+    let path = transfer::export_asset(&asset, &destination, format, force, &config::data_dir())?;
+    println!(
+        "exported {} {} -> {}",
+        asset.kind.as_str(),
+        asset.name,
+        path.display()
+    );
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn import_command(
+    cfg: &Config,
+    source: &Path,
+    kind: Kind,
+    dest: Option<PathBuf>,
+    on_conflict: &str,
+    dry_run: bool,
+    allow_invalid: bool,
+    json: bool,
+) -> Result<()> {
+    let conflict = transfer::Conflict::parse(on_conflict).ok_or_else(|| {
+        anyhow::anyhow!("unknown conflict policy `{on_conflict}` (skip, overwrite, rename)")
+    })?;
+    let destination = match dest {
+        Some(path) => Source::new(kind, path.to_string_lossy()),
+        None => cfg.install_source(kind).cloned().ok_or_else(|| {
+            anyhow::anyhow!("no source configured for {}s; pass --dest", kind.plural())
+        })?,
+    };
+    let report = transfer::import_path(
+        source,
+        kind,
+        &destination,
+        conflict,
+        dry_run,
+        allow_invalid,
+        &cfg.lint,
+        &cfg.history,
+        &history_root(),
+        &config::data_dir(),
+    )?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        for item in &report.imported {
+            println!(
+                "{:<12} {} {}",
+                item.action,
+                item.kind,
+                item.path.as_deref().unwrap_or(&item.source)
+            );
+            for diagnostic in &item.diagnostics {
+                let label = match diagnostic.severity {
+                    lint::Severity::Error => "error",
+                    lint::Severity::Warning => "warning",
+                };
+                println!("  {label:<7} {}: {}", diagnostic.field, diagnostic.message);
+            }
+        }
+        println!(
+            "{} imported, {} skipped, {} failed{}",
+            report
+                .imported
+                .len()
+                .saturating_sub(report.failed + report.skipped),
+            report.skipped,
+            report.failed,
+            if report.dry_run { " (dry run)" } else { "" }
+        );
+    }
+    if report.failed > 0 {
+        std::process::exit(1);
+    }
+    Ok(())
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn parse_args(values: &[String]) -> Result<BTreeMap<String, String>> {
+    let mut args = BTreeMap::new();
+    for value in values {
+        let (key, value) = value
+            .split_once('=')
+            .ok_or_else(|| anyhow::anyhow!("expected KEY=VALUE, got `{value}`"))?;
+        let key = key.trim().trim_start_matches('$').to_ascii_uppercase();
+        if key.is_empty() {
+            anyhow::bail!("placeholder name is empty in `{value}`");
+        }
+        args.insert(key, value.to_string());
+    }
+    Ok(args)
+}
+
+fn format_ms(value: Option<u64>) -> String {
+    match value {
+        Some(value) => format!("{:.1}s", value as f64 / 1000.0),
+        None => "—".into(),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn test_command(
+    cfg: &Config,
+    query: &str,
+    kind: Option<Kind>,
+    model: Option<&str>,
+    message: &str,
+    arg_values: &[String],
+    json: bool,
+    no_stream: bool,
+) -> Result<()> {
+    let asset = resolve_asset(cfg, query, kind)?;
+    let model = model.unwrap_or(&cfg.ai.model).trim().to_string();
+    if model.is_empty() {
+        anyhow::bail!("model is empty; pass --model or set [ai].model");
+    }
+    let args = parse_args(arg_values)?;
+    let prompt = prompt::build(&asset, &args, &cfg.ai)?;
+    let prompt_hash = prompt::prompt_hash(&prompt.system);
+    let started = Instant::now();
+
+    let result = ai::run(&asset, &cfg.ai, &model, &args, message, &mut |chunk| {
+        if !json && !no_stream {
+            print!("{chunk}");
+            let _ = io::stdout().flush();
+        }
+    });
+
+    match result {
+        Ok(outcome) => {
+            let record = runs::RunRecord {
+                at: now_ms(),
+                kind: asset.kind,
+                name: asset.name.clone(),
+                asset_path: asset.path.display().to_string(),
+                model: model.clone(),
+                prompt_hash,
+                prompt_bytes: outcome.prompt.len(),
+                args: args.clone(),
+                user_message: message.to_string(),
+                response: outcome.completion.text.clone(),
+                prompt_tokens: outcome.completion.usage.prompt_tokens,
+                completion_tokens: outcome.completion.usage.completion_tokens,
+                total_tokens: outcome.completion.usage.total_tokens,
+                latency_ms: outcome.completion.latency_ms,
+                ttft_ms: outcome.completion.ttft_ms,
+                status: "completed".into(),
+                error: None,
+            };
+            let path = runs::record(&runs_root(), &asset, record.clone())?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string(&serde_json::json!({
+                        "run": record,
+                        "path": path.display().to_string(),
+                        "inlined_files": outcome.stats.inlined,
+                        "summarized_files": outcome.stats.summarized,
+                        "placeholders": outcome.stats.placeholders,
+                    }))?
+                );
+            } else {
+                if !no_stream {
+                    println!();
+                }
+                println!(
+                    "model: {}  prompt: {} bytes  placeholders: {}",
+                    model,
+                    outcome.prompt.len(),
+                    if outcome.stats.placeholders.is_empty() {
+                        "none".into()
+                    } else {
+                        outcome.stats.placeholders.join(", ")
+                    }
+                );
+                println!(
+                    "tokens: prompt {}  completion {}  total {}",
+                    outcome.completion.usage.prompt_tokens.unwrap_or(0),
+                    outcome.completion.usage.completion_tokens.unwrap_or(0),
+                    outcome.completion.usage.total_tokens.unwrap_or(0)
+                );
+                println!(
+                    "latency: {}  ttft: {}  files: {} inlined, {} summarized",
+                    format_ms(Some(outcome.completion.latency_ms)),
+                    format_ms(outcome.completion.ttft_ms),
+                    outcome.stats.inlined,
+                    outcome.stats.summarized
+                );
+                println!("recorded: {}", path.display());
+            }
+            Ok(())
+        }
+        Err(error) => {
+            let record = runs::RunRecord {
+                at: now_ms(),
+                kind: asset.kind,
+                name: asset.name.clone(),
+                asset_path: asset.path.display().to_string(),
+                model,
+                prompt_hash,
+                prompt_bytes: prompt.system.len(),
+                args,
+                user_message: message.to_string(),
+                response: String::new(),
+                prompt_tokens: None,
+                completion_tokens: None,
+                total_tokens: None,
+                latency_ms: started.elapsed().as_millis() as u64,
+                ttft_ms: None,
+                status: "error".into(),
+                error: Some(format!("{error:#}")),
+            };
+            let _ = runs::record(&runs_root(), &asset, record);
+            Err(error)
+        }
+    }
+}
+
+fn runs_command(cfg: &Config, query: &str, kind: Option<Kind>, json: bool) -> Result<()> {
+    let asset = resolve_asset(cfg, query, kind)?;
+    let records = runs::list(&runs_root(), &asset)?;
+    if json {
+        for record in &records {
+            println!("{}", serde_json::to_string(record)?);
+        }
+        return Ok(());
+    }
+    if records.is_empty() {
+        println!("no test runs for {}", asset.path.display());
+        return Ok(());
+    }
+    for record in &records {
+        println!(
+            "{:<20} {:<28} {:<10} {:>8} {:>9} {:>8}",
+            history::format_at(record.at / 1000),
+            record.model,
+            record.status,
+            record
+                .total_tokens
+                .map_or("—".to_string(), |tokens| tokens.to_string()),
+            format_ms(Some(record.latency_ms)),
+            format_ms(record.ttft_ms)
+        );
+        if let Some(error) = &record.error {
+            println!("  error: {error}");
+        }
     }
     Ok(())
 }

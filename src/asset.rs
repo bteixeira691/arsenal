@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -11,6 +12,7 @@ use walkdir::{DirEntry, WalkDir};
 use crate::config::{Behavior, Source};
 
 pub const KIND_LETTERS: [char; 5] = ['S', 'A', 'C', 'R', 'P'];
+const MAX_ASSET_BYTES: u64 = 16 * 1024 * 1024;
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -231,6 +233,13 @@ pub struct Asset {
 
 impl Asset {
     pub fn load(path: &Path, kind: Kind, source: &str) -> Result<Asset, String> {
+        let metadata = fs::metadata(path).map_err(|e| e.to_string())?;
+        if metadata.len() > MAX_ASSET_BYTES {
+            return Err(format!(
+                "{} is larger than the {MAX_ASSET_BYTES}-byte asset limit",
+                path.display()
+            ));
+        }
         let bytes = fs::read(path).map_err(|e| e.to_string())?;
         let text = String::from_utf8_lossy(&bytes).into_owned();
         let frontmatter = split_frontmatter(&text);
@@ -259,11 +268,10 @@ impl Asset {
             .filter(|description| !description.is_empty())
             .unwrap_or_else(|| summarize_body(&frontmatter.body));
 
-        let metadata = fs::metadata(path).ok();
-        let modified = metadata.as_ref().and_then(|m| m.modified().ok());
-        let size = metadata.as_ref().map(|m| m.len());
+        let modified = metadata.modified().ok();
+        let size = Some(metadata.len());
         let tags = frontmatter.tags();
-        let fingerprint = fingerprint(&bytes);
+        let fingerprint = fingerprint_bytes(&bytes);
 
         Ok(Asset {
             path: path.to_path_buf(),
@@ -289,9 +297,20 @@ impl Asset {
             self.description
         )
     }
+
+    /// True when this asset is a skill directory (`<source>/<name>/SKILL.md`)
+    /// rather than a flat Markdown file directly in the source root.
+    pub fn is_bundle(&self) -> bool {
+        self.kind == Kind::Skill
+            && self.path.file_name().is_some_and(|name| name == "SKILL.md")
+            && self
+                .path
+                .parent()
+                .is_some_and(|parent| parent != crate::config::expand_path(&self.source))
+    }
 }
 
-fn fingerprint(bytes: &[u8]) -> u64 {
+pub fn fingerprint_bytes(bytes: &[u8]) -> u64 {
     // FNV-1a: stable across builds and platforms.
     let mut hash = 0xcbf2_9ce4_8422_2325u64;
     for byte in bytes {
@@ -384,8 +403,16 @@ fn candidate_files(
     let mut files = Vec::new();
     if source.kind == Kind::Skill {
         let direct = base.join("SKILL.md");
-        if direct.is_file() {
+        if direct.is_file() && !is_symlink(&direct) {
             files.push(direct);
+        } else if is_symlink(&direct) {
+            warn(
+                warnings,
+                format!(
+                    "{}: symbolic-link skill entrypoint skipped",
+                    direct.display()
+                ),
+            );
         }
         match fs::read_dir(base) {
             Ok(entries) => {
@@ -395,12 +422,22 @@ fn candidate_files(
                     if hidden {
                         continue;
                     }
-                    if path.is_dir() {
+                    let Ok(metadata) = fs::symlink_metadata(&path) else {
+                        continue;
+                    };
+                    if metadata.file_type().is_symlink() {
+                        warn(
+                            warnings,
+                            format!("{}: symbolic link skipped", path.display()),
+                        );
+                        continue;
+                    }
+                    if metadata.is_dir() {
                         let skill = path.join("SKILL.md");
-                        if skill.is_file() {
+                        if skill.is_file() && !is_symlink(&skill) {
                             files.push(skill);
                         }
-                    } else if is_markdown(&path) {
+                    } else if metadata.is_file() && is_markdown(&path) {
                         files.push(path);
                     }
                 }
@@ -443,6 +480,14 @@ fn is_relevant_entry(entry: &DirEntry) -> bool {
         return false;
     }
     true
+}
+
+pub fn is_markdown_path(path: &Path) -> bool {
+    is_markdown(path)
+}
+
+fn is_symlink(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_symlink())
 }
 
 fn is_markdown(path: &Path) -> bool {
@@ -515,6 +560,17 @@ impl std::fmt::Display for CreateError {
     }
 }
 
+/// Destination file for a new asset of `kind`. Skills live in a directory as
+/// `SKILL.md`; every other kind is a single Markdown file.
+pub fn asset_path(source: &Source, kind: Kind, name: &str) -> PathBuf {
+    let slug = slugify(name);
+    let base = source.resolved();
+    match kind {
+        Kind::Skill => base.join(slug).join("SKILL.md"),
+        _ => base.join(format!("{slug}.md")),
+    }
+}
+
 pub fn create_asset(
     source: &Source,
     kind: Kind,
@@ -523,11 +579,7 @@ pub fn create_asset(
 ) -> Result<PathBuf, CreateError> {
     validate_name(name).map_err(CreateError::InvalidName)?;
     let slug = slugify(name);
-    let base = source.resolved();
-    let path = match kind {
-        Kind::Skill => base.join(&slug).join("SKILL.md"),
-        _ => base.join(format!("{slug}.md")),
-    };
+    let path = asset_path(source, kind, name);
     if path.exists() {
         return Err(CreateError::Exists(path));
     }
@@ -589,6 +641,28 @@ pub fn template(kind: Kind, slug: &str, description: &str) -> String {
     }
 }
 
+/// Write `contents` to `path` via a temporary file in the same directory, so a
+/// crash never leaves a partially written asset.
+pub fn write_atomic(path: &Path, contents: &str) -> std::io::Result<()> {
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+    temp.write_all(contents.as_bytes())?;
+    temp.flush()?;
+    temp.as_file().sync_all()?;
+    if let Ok(metadata) = fs::metadata(path) {
+        temp.as_file().set_permissions(metadata.permissions())?;
+    }
+    #[cfg(windows)]
+    if path.exists() {
+        fs::remove_file(path)?;
+    }
+    temp.persist(path).map_err(|error| error.error)?;
+    Ok(())
+}
+
 /// Recursively copy `src` into `dst`, preserving file permissions and skipping
 /// `.git` entries. Returns the number of files copied.
 pub fn copy_tree(src: &Path, dst: &Path) -> Result<usize, String> {
@@ -608,12 +682,10 @@ pub fn copy_tree(src: &Path, dst: &Path) -> Result<usize, String> {
             fs::copy(entry.path(), &target).map_err(|e| format!("{}: {e}", target.display()))?;
             files += 1;
         } else if entry.file_type().is_symlink() {
-            let metadata = fs::metadata(entry.path()).map_err(|e| e.to_string())?;
-            if metadata.is_file() {
-                fs::copy(entry.path(), &target)
-                    .map_err(|e| format!("{}: {e}", target.display()))?;
-                files += 1;
-            }
+            return Err(format!(
+                "{} is a symbolic link; refusing to copy untrusted links",
+                entry.path().display()
+            ));
         }
     }
     Ok(files)
@@ -873,6 +945,18 @@ mod tests {
         assert!(target.join("SKILL.md").is_file());
         assert!(target.join("scripts/run.sh").is_file());
         assert!(!target.join(".git").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn copy_tree_rejects_symlinks() {
+        let source = tempfile::tempdir().unwrap();
+        fs::create_dir_all(source.path().join("scripts")).unwrap();
+        fs::write(source.path().join("SKILL.md"), "skill").unwrap();
+        std::os::unix::fs::symlink("/etc/hosts", source.path().join("scripts/leak")).unwrap();
+        let destination = tempfile::tempdir().unwrap();
+        let error = copy_tree(source.path(), &destination.path().join("copy")).unwrap_err();
+        assert!(error.contains("symbolic link"), "{error}");
     }
 
     #[test]
