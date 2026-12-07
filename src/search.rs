@@ -217,6 +217,7 @@ fn name_cmp(a: &Asset, b: &Asset) -> std::cmp::Ordering {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::asset::Fingerprint;
     use std::collections::BTreeMap;
     use std::path::PathBuf;
 
@@ -232,7 +233,7 @@ mod tests {
             body: String::new(),
             modified: None,
             size: None,
-            fingerprint: 0,
+            fingerprint: Fingerprint::default(),
         }
     }
 
@@ -261,7 +262,7 @@ mod tests {
             }
         }
         fn matcher() -> SkimMatcherV2 {
-            SkimMatcherV2::default()
+            SkimMatcherV2::default().ignore_case()
         }
     }
 
@@ -288,6 +289,20 @@ mod tests {
             &Fixture::matcher(),
         );
         assert_eq!(indices.len(), 2);
+    }
+
+    #[test]
+    fn capitalized_query_matches_lowercase_name() {
+        let assets = vec![asset(Kind::Skill, "deploy", "ship it", &[])];
+        let indices = select(
+            &assets,
+            None,
+            "Deploy",
+            SortMode::Kind,
+            false,
+            &SkimMatcherV2::default().ignore_case(),
+        );
+        assert_eq!(indices, vec![0]);
     }
 
     #[test]

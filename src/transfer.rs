@@ -95,15 +95,6 @@ fn slug_for(asset: &Asset) -> String {
     }
 }
 
-fn is_skill_bundle(asset: &Asset) -> bool {
-    asset.kind == Kind::Skill
-        && asset
-            .path
-            .file_name()
-            .is_some_and(|name| name == "SKILL.md")
-        && asset.path.parent().is_some()
-}
-
 fn bundle_files(directory: &Path) -> Result<Vec<PathBuf>> {
     let mut files = Vec::new();
     for entry in WalkDir::new(directory)
@@ -163,6 +154,30 @@ fn prepare_destination(path: &Path, force: bool, trash: &Path) -> Result<()> {
     Ok(())
 }
 
+fn comparable_path(path: &Path) -> PathBuf {
+    if let Ok(canonical) = fs::canonicalize(path) {
+        return canonical;
+    }
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    match fs::canonicalize(parent) {
+        Ok(parent) => parent.join(path.file_name().unwrap_or_default()),
+        Err(_) => path.to_path_buf(),
+    }
+}
+
+/// The export destination must not be the asset itself, sit inside it, or
+/// contain it: `--force` would otherwise trash the thing being exported.
+fn destination_overlaps_asset(destination: &Path, asset: &Asset) -> bool {
+    let destination = comparable_path(destination);
+    let asset_path = comparable_path(&asset.path);
+    destination == asset_path
+        || destination.starts_with(&asset_path)
+        || asset_path.starts_with(&destination)
+}
+
 /// Export one asset as a zip archive or a directory.
 pub fn export_asset(
     asset: &Asset,
@@ -193,16 +208,22 @@ pub fn export_asset(
     if let Some(parent) = destination.parent() {
         fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
     }
-    prepare_destination(&destination, force, trash)?;
+    if destination_overlaps_asset(&destination, asset) {
+        bail!(
+            "export destination {} overlaps the asset at {}; choose another destination",
+            destination.display(),
+            asset.path.display()
+        );
+    }
 
     match format {
-        Format::Zip => export_zip(asset, &destination, &slug)?,
-        Format::Dir => export_dir(asset, &destination)?,
+        Format::Zip => export_zip(asset, &destination, &slug, force, trash)?,
+        Format::Dir => export_dir(asset, &destination, force, trash)?,
     }
     Ok(destination)
 }
 
-fn export_dir(asset: &Asset, destination: &Path) -> Result<()> {
+fn export_dir(asset: &Asset, destination: &Path, force: bool, trash: &Path) -> Result<()> {
     let parent = destination
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -212,7 +233,7 @@ fn export_dir(asset: &Asset, destination: &Path) -> Result<()> {
         let staging = tempfile::Builder::new()
             .prefix(".arsenal-export-")
             .tempdir_in(parent)?;
-        if is_skill_bundle(asset) {
+        if asset.is_bundle() {
             let source = asset
                 .path
                 .parent()
@@ -227,6 +248,7 @@ fn export_dir(asset: &Asset, destination: &Path) -> Result<()> {
                 )
             })?;
         }
+        prepare_destination(destination, force, trash)?;
         fs::rename(staging.path(), destination)
             .with_context(|| format!("moving export into {}", destination.display()))?;
     } else {
@@ -238,6 +260,7 @@ fn export_dir(asset: &Asset, destination: &Path) -> Result<()> {
                 destination.display()
             )
         })?;
+        prepare_destination(destination, force, trash)?;
         temporary
             .persist(destination)
             .map_err(|error| error.error)
@@ -246,7 +269,13 @@ fn export_dir(asset: &Asset, destination: &Path) -> Result<()> {
     Ok(())
 }
 
-fn export_zip(asset: &Asset, destination: &Path, slug: &str) -> Result<()> {
+fn export_zip(
+    asset: &Asset,
+    destination: &Path,
+    slug: &str,
+    force: bool,
+    trash: &Path,
+) -> Result<()> {
     let parent = destination
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -256,7 +285,7 @@ fn export_zip(asset: &Asset, destination: &Path, slug: &str) -> Result<()> {
     {
         let mut writer = ZipWriter::new(temporary.as_file());
 
-        if is_skill_bundle(asset) {
+        if asset.is_bundle() {
             let source = asset
                 .path
                 .parent()
@@ -285,6 +314,7 @@ fn export_zip(asset: &Asset, destination: &Path, slug: &str) -> Result<()> {
         }
         writer.finish().context("finalizing zip archive")?;
     }
+    prepare_destination(destination, force, trash)?;
     temporary
         .persist(destination)
         .map_err(|error| error.error)
@@ -304,7 +334,7 @@ fn zip_options(path: &Path) -> SimpleFileOptions {
     options
 }
 
-fn extract_zip(source: &Path, destination: &Path) -> Result<()> {
+fn extract_zip(source: &Path, destination: &Path) -> Result<u64> {
     let file = File::open(source).with_context(|| format!("opening {}", source.display()))?;
     let mut archive = ZipArchive::new(file).context("reading zip archive")?;
     if archive.len() > MAX_ZIP_ENTRIES {
@@ -321,37 +351,30 @@ fn extract_zip(source: &Path, destination: &Path) -> Result<()> {
         if entry.is_dir() {
             continue;
         }
-        if entry.name().contains('\0') {
+        let name = entry.name()?.into_owned();
+        if name.contains('\0') {
             bail!("archive entry contains a NUL byte");
         }
         let Some(relative) = entry.enclosed_name() else {
-            bail!(
-                "archive entry `{}` escapes the extraction root",
-                entry.name()
-            );
+            bail!("archive entry `{name}` escapes the extraction root");
         };
         if !seen.insert(relative.clone()) {
-            bail!("archive contains duplicate entry `{}`", entry.name());
+            bail!("archive contains duplicate entry `{name}`");
         }
         #[cfg(unix)]
         if let Some(mode) = entry.unix_mode()
             && mode & 0o170000 == 0o120000
         {
-            bail!("archive entry `{}` is a symbolic link", entry.name());
+            bail!("archive entry `{name}` is a symbolic link");
         }
         if entry.size() > MAX_ZIP_FILE_BYTES {
             bail!(
-                "archive entry `{}` is {} bytes; the limit is {MAX_ZIP_FILE_BYTES}",
-                entry.name(),
+                "archive entry `{name}` is {} bytes; the limit is {MAX_ZIP_FILE_BYTES}",
                 entry.size()
             );
         }
-        total = total.saturating_add(entry.size());
-        if total > MAX_ZIP_TOTAL_BYTES {
-            bail!("archive expands beyond {MAX_ZIP_TOTAL_BYTES} bytes");
-        }
         let target = clean_join(destination, &relative)
-            .ok_or_else(|| anyhow::anyhow!("unsafe archive path `{}`", entry.name()))?;
+            .ok_or_else(|| anyhow::anyhow!("unsafe archive path `{name}`"))?;
         if let Some(parent) = target.parent() {
             fs::create_dir_all(parent)?;
         }
@@ -359,13 +382,10 @@ fn extract_zip(source: &Path, destination: &Path) -> Result<()> {
         let mut output =
             File::create(&target).with_context(|| format!("creating {}", target.display()))?;
         let mut limited = std::io::Read::take(&mut entry, MAX_ZIP_FILE_BYTES + 1);
-        let written = io::copy(&mut limited, &mut output)
-            .with_context(|| format!("extracting {}", entry.name()))?;
+        let written =
+            io::copy(&mut limited, &mut output).with_context(|| format!("extracting {name}"))?;
         if written > MAX_ZIP_FILE_BYTES {
-            bail!(
-                "archive entry `{}` expands beyond {MAX_ZIP_FILE_BYTES} bytes",
-                entry.name()
-            );
+            bail!("archive entry `{name}` expands beyond {MAX_ZIP_FILE_BYTES} bytes");
         }
         total = total.saturating_add(written);
         if total > MAX_ZIP_TOTAL_BYTES {
@@ -382,7 +402,7 @@ fn extract_zip(source: &Path, destination: &Path) -> Result<()> {
     if extracted == 0 {
         bail!("archive contains no files");
     }
-    Ok(())
+    Ok(total)
 }
 
 fn collect_candidates(root: &Path, kind: Kind) -> Result<Vec<PathBuf>> {
@@ -746,7 +766,7 @@ mod tests {
         let archive = File::open(&out).unwrap();
         let mut zip = ZipArchive::new(archive).unwrap();
         let names: Vec<String> = (0..zip.len())
-            .map(|index| zip.by_index(index).unwrap().name().to_string())
+            .map(|index| zip.by_index(index).unwrap().name().unwrap().to_string())
             .collect();
         assert!(names.contains(&"demo/SKILL.md".to_string()));
         assert!(names.contains(&"demo/scripts/run.sh".to_string()));
@@ -815,6 +835,31 @@ mod tests {
     }
 
     #[test]
+    fn zip_extraction_counts_each_entry_once() {
+        let work = tempfile::tempdir().unwrap();
+        let out = work.path().join("plain.zip");
+        let file = File::create(&out).unwrap();
+        let mut writer = ZipWriter::new(file);
+        let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+        writer.start_file("a.md", options).unwrap();
+        writer.write_all(b"hello").unwrap();
+        writer.start_file("b.md", options).unwrap();
+        writer.write_all(b"world!").unwrap();
+        writer.finish().unwrap();
+        let staging = tempfile::tempdir().unwrap();
+        let total = extract_zip(&out, staging.path()).unwrap();
+        assert_eq!(total, 11);
+        assert_eq!(
+            fs::read_to_string(staging.path().join("a.md")).unwrap(),
+            "hello"
+        );
+        assert_eq!(
+            fs::read_to_string(staging.path().join("b.md")).unwrap(),
+            "world!"
+        );
+    }
+
+    #[test]
     fn flat_skills_export_as_skill_md_bundles() {
         let work = tempfile::tempdir().unwrap();
         let file = work.path().join("flat.md");
@@ -829,9 +874,40 @@ mod tests {
         let archive = File::open(&out).unwrap();
         let mut zip = ZipArchive::new(archive).unwrap();
         let names: Vec<String> = (0..zip.len())
-            .map(|index| zip.by_index(index).unwrap().name().to_string())
+            .map(|index| zip.by_index(index).unwrap().name().unwrap().to_string())
             .collect();
         assert!(names.contains(&"flat/SKILL.md".to_string()));
+    }
+
+    #[test]
+    fn root_level_skill_does_not_export_siblings_as_a_bundle() {
+        let work = tempfile::tempdir().unwrap();
+        let skills = work.path().join("skills");
+        let sibling = skills.join("other");
+        fs::create_dir_all(&sibling).unwrap();
+        let root_skill = skills.join("SKILL.md");
+        fs::write(
+            &root_skill,
+            "---\nname: root-skill\ndescription: root\n---\n\nroot body that is long enough.",
+        )
+        .unwrap();
+        fs::write(
+            sibling.join("SKILL.md"),
+            "---\nname: other\ndescription: sibling\n---\n\nsibling body that is long enough.",
+        )
+        .unwrap();
+        let asset = Asset::load(&root_skill, Kind::Skill, &skills.to_string_lossy()).unwrap();
+        assert!(!asset.is_bundle());
+
+        let out = work.path().join("out.zip");
+        export_asset(&asset, &out, Format::Zip, false, &work.path().join("trash")).unwrap();
+        let archive = File::open(&out).unwrap();
+        let mut zip = ZipArchive::new(archive).unwrap();
+        let names: Vec<String> = (0..zip.len())
+            .map(|index| zip.by_index(index).unwrap().name().unwrap().to_string())
+            .collect();
+        let _ = &mut zip;
+        assert_eq!(names, vec!["root-skill/SKILL.md".to_string()]);
     }
 
     #[test]
@@ -923,5 +999,49 @@ mod tests {
         .unwrap();
         assert_eq!(report.failed, 0);
         assert!(dest.path().join("reviewer.md").is_file());
+    }
+
+    #[test]
+    fn export_refuses_a_destination_that_overlaps_the_asset() {
+        let work = tempfile::tempdir().unwrap();
+        let path = setup_skill(work.path());
+        let asset = asset(&path);
+        let error = export_asset(
+            &asset,
+            work.path(),
+            Format::Dir,
+            true,
+            &work.path().join("trash"),
+        )
+        .unwrap_err();
+        assert!(format!("{error:#}").contains("overlaps"), "{error:#}");
+        assert!(path.is_file());
+    }
+
+    #[test]
+    fn failed_export_preserves_the_previous_destination() {
+        let work = tempfile::tempdir().unwrap();
+        let source = work.path().join("reviewer.md");
+        fs::write(
+            &source,
+            "---\nname: reviewer\ndescription: Reviews\n---\n\nbody",
+        )
+        .unwrap();
+        let asset = Asset::load(&source, Kind::Agent, "test").unwrap();
+        let out = work.path().join("out");
+        fs::create_dir_all(&out).unwrap();
+        let destination = out.join("reviewer.md");
+        fs::write(&destination, "OLD").unwrap();
+        fs::remove_file(&source).unwrap();
+
+        export_asset(
+            &asset,
+            &destination,
+            Format::Dir,
+            true,
+            &work.path().join("trash"),
+        )
+        .unwrap_err();
+        assert_eq!(fs::read_to_string(&destination).unwrap(), "OLD");
     }
 }

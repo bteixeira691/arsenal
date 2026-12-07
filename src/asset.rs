@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use walkdir::{DirEntry, WalkDir};
 
 use crate::config::{Behavior, Source};
@@ -228,7 +229,7 @@ pub struct Asset {
     pub modified: Option<SystemTime>,
     pub size: Option<u64>,
     /// Stable content fingerprint used to spot identical copies across roots.
-    pub fingerprint: u64,
+    pub fingerprint: Fingerprint,
 }
 
 impl Asset {
@@ -308,16 +309,60 @@ impl Asset {
                 .parent()
                 .is_some_and(|parent| parent != crate::config::expand_path(&self.source))
     }
+
+    /// What a delete must remove: the whole bundle directory for skills, the
+    /// Markdown file otherwise. Uses canonical paths so a source root written
+    /// with `..` or a symlink is never mistaken for a skill directory.
+    pub fn removal_target(&self) -> PathBuf {
+        let parent = self.path.parent();
+        let bundled = self.kind == Kind::Skill
+            && self.path.file_name().is_some_and(|name| name == "SKILL.md")
+            && parent.is_some_and(|parent| {
+                canonical_or(parent) != canonical_or(&crate::config::expand_path(&self.source))
+            });
+        match (bundled, parent) {
+            (true, Some(parent)) => parent.to_path_buf(),
+            _ => self.path.clone(),
+        }
+    }
 }
 
-pub fn fingerprint_bytes(bytes: &[u8]) -> u64 {
-    // FNV-1a: stable across builds and platforms.
-    let mut hash = 0xcbf2_9ce4_8422_2325u64;
-    for byte in bytes {
-        hash ^= u64::from(*byte);
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+fn canonical_or(path: &Path) -> PathBuf {
+    fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// Full SHA-256 content digest. Unlike a truncated hash it keeps collision
+/// resistance across an entire asset catalog.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Default)]
+pub struct Fingerprint([u8; 32]);
+
+impl Fingerprint {
+    pub fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
     }
-    hash
+
+    pub fn to_hex(self) -> String {
+        use std::fmt::Write;
+        self.as_bytes()
+            .iter()
+            .fold(String::with_capacity(64), |mut out, byte| {
+                let _ = write!(out, "{byte:02x}");
+                out
+            })
+    }
+}
+
+impl std::fmt::Display for Fingerprint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.to_hex())
+    }
+}
+
+pub fn fingerprint_bytes(bytes: &[u8]) -> Fingerprint {
+    let digest = Sha256::digest(bytes);
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&digest);
+    Fingerprint(out)
 }
 
 fn summarize_body(body: &str) -> String {
@@ -360,7 +405,7 @@ const MAX_WARNINGS: usize = 25;
 pub fn scan(sources: &[Source], behavior: &Behavior) -> ScanReport {
     let mut assets = Vec::new();
     let mut warnings = Vec::new();
-    let mut seen: HashSet<PathBuf> = HashSet::new();
+    let mut seen: HashSet<(PathBuf, Kind)> = HashSet::new();
     let mut active_sources = 0;
 
     for source in sources {
@@ -371,7 +416,7 @@ pub fn scan(sources: &[Source], behavior: &Behavior) -> ScanReport {
         active_sources += 1;
         for path in candidate_files(source, &base, behavior, &mut warnings) {
             let canonical = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
-            if !seen.insert(canonical) {
+            if !seen.insert((canonical, source.kind)) {
                 continue;
             }
             match Asset::load(&path, source.kind, &source.path) {
@@ -571,6 +616,57 @@ pub fn asset_path(source: &Source, kind: Kind, name: &str) -> PathBuf {
     }
 }
 
+/// Resolve the destination for a new asset and make sure it stays inside the
+/// source root. Parent directories are created one component at a time so a
+/// symlinked directory can never redirect writes outside the root.
+pub fn prepare_create_path(source: &Source, path: &Path) -> Result<PathBuf, CreateError> {
+    let root = source.resolved();
+    let relative = path.strip_prefix(&root).map_err(|_| {
+        CreateError::Io(format!(
+            "{} is outside the source root {}",
+            path.display(),
+            root.display()
+        ))
+    })?;
+    fs::create_dir_all(&root).map_err(|e| CreateError::Io(format!("{}: {e}", root.display())))?;
+    let root =
+        fs::canonicalize(&root).map_err(|e| CreateError::Io(format!("{}: {e}", root.display())))?;
+    let mut current = root.clone();
+    for component in relative.parent().unwrap_or(Path::new("")).components() {
+        let std::path::Component::Normal(part) = component else {
+            return Err(CreateError::Io(format!(
+                "{} contains an unsupported path component",
+                path.display()
+            )));
+        };
+        let next = current.join(part);
+        match fs::symlink_metadata(&next) {
+            Ok(_) => {
+                let canonical = fs::canonicalize(&next)
+                    .map_err(|e| CreateError::Io(format!("{}: {e}", next.display())))?;
+                if !canonical.starts_with(&root) {
+                    return Err(CreateError::Io(format!(
+                        "{} resolves outside the source root {}",
+                        next.display(),
+                        root.display()
+                    )));
+                }
+                current = canonical;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                fs::create_dir(&next)
+                    .map_err(|e| CreateError::Io(format!("{}: {e}", next.display())))?;
+                current = next;
+            }
+            Err(error) => return Err(CreateError::Io(format!("{}: {error}", next.display()))),
+        }
+    }
+    let file_name = relative
+        .file_name()
+        .ok_or_else(|| CreateError::Io(format!("{} has no file name", path.display())))?;
+    Ok(current.join(file_name))
+}
+
 pub fn create_asset(
     source: &Source,
     kind: Kind,
@@ -580,16 +676,18 @@ pub fn create_asset(
     validate_name(name).map_err(CreateError::InvalidName)?;
     let slug = slugify(name);
     let path = asset_path(source, kind, name);
+    let path = prepare_create_path(source, &path)?;
     if path.exists() {
         return Err(CreateError::Exists(path));
     }
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|e| CreateError::Io(format!("{}: {e}", parent.display())))?;
-    }
     let content = template(kind, &slug, description);
-    fs::write(&path, content).map_err(|e| CreateError::Io(format!("{}: {e}", path.display())))?;
-    Ok(path)
+    match write_new(&path, &content) {
+        Ok(()) => Ok(path),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            Err(CreateError::Exists(path))
+        }
+        Err(error) => Err(CreateError::Io(format!("{}: {error}", path.display()))),
+    }
 }
 
 fn yaml_scalar(value: &str) -> String {
@@ -660,6 +758,21 @@ pub fn write_atomic(path: &Path, contents: &str) -> std::io::Result<()> {
         fs::remove_file(path)?;
     }
     temp.persist(path).map_err(|error| error.error)?;
+    Ok(())
+}
+
+/// Write `contents` to `path` only when `path` does not exist yet, staging the
+/// data in a temporary file in the same directory first.
+pub fn write_new(path: &Path, contents: &str) -> std::io::Result<()> {
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+    temp.write_all(contents.as_bytes())?;
+    temp.flush()?;
+    temp.as_file().sync_all()?;
+    temp.persist_noclobber(path).map_err(|error| error.error)?;
     Ok(())
 }
 
@@ -830,6 +943,47 @@ mod tests {
     }
 
     #[test]
+    fn fingerprint_is_the_full_sha256_digest() {
+        let fingerprint = fingerprint_bytes(b"abc");
+        assert_eq!(
+            fingerprint.to_hex(),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(fingerprint.as_bytes().len(), 32);
+        assert_eq!(fingerprint.to_string(), fingerprint.to_hex());
+        assert_ne!(fingerprint, fingerprint_bytes(b"abd"));
+    }
+
+    #[test]
+    fn same_directory_can_be_scanned_for_multiple_kinds() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("shared");
+        let skill = root.join("demo");
+        fs::create_dir_all(&skill).unwrap();
+        fs::write(
+            skill.join("SKILL.md"),
+            "---\nname: demo\ndescription: Demo\n---\nBody\n",
+        )
+        .unwrap();
+
+        let sources = vec![
+            Source::new(Kind::Skill, root.to_string_lossy()),
+            Source::new(Kind::Agent, root.to_string_lossy()),
+        ];
+        let report = scan(&sources, &Behavior::default());
+        assert_eq!(report.assets.len(), 2, "{:?}", report.warnings);
+        for kind in [Kind::Skill, Kind::Agent] {
+            let asset = report
+                .assets
+                .iter()
+                .find(|asset| asset.kind == kind)
+                .unwrap();
+            let first = sources.iter().find(|source| source.kind == kind).unwrap();
+            assert_eq!(asset.source, first.path);
+        }
+    }
+
+    #[test]
     fn scans_skills_agents_and_nested_commands() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
@@ -927,6 +1081,37 @@ mod tests {
         let agent_source = Source::new(Kind::Agent, dir.path().join("agents").to_string_lossy());
         let path = create_asset(&agent_source, Kind::Agent, "Reviewer", "Reviews").unwrap();
         assert!(path.ends_with("reviewer.md"));
+    }
+
+    #[test]
+    fn write_new_never_overwrites() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("asset.md");
+        write_new(&path, "first").unwrap();
+        let error = write_new(&path, "second").unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "first");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn create_refuses_symlinked_directory_escaping_the_source() {
+        let directory = tempfile::tempdir().unwrap();
+        let source_root = directory.path().join("skills");
+        fs::create_dir_all(&source_root).unwrap();
+        let outside = directory.path().join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, source_root.join("escape")).unwrap();
+        let source = Source::new(Kind::Skill, source_root.to_string_lossy());
+
+        let error = create_asset(&source, Kind::Skill, "escape", "nope").unwrap_err();
+        assert!(matches!(error, CreateError::Io(_)), "{error}");
+        assert!(!outside.join("SKILL.md").exists());
+        assert!(fs::read_dir(&outside).unwrap().next().is_none());
+
+        let path = create_asset(&source, Kind::Skill, "normal", "ok").unwrap();
+        assert!(path.is_file());
+        assert!(path.ends_with("normal/SKILL.md"));
     }
 
     #[test]

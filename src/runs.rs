@@ -5,7 +5,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -54,15 +54,41 @@ pub fn record(root: &Path, asset: &Asset, mut run: RunRecord) -> Result<PathBuf>
     if run.at == 0 {
         run.at = now_ms();
     }
-    let mut path = directory.join(format!("{}.json", run.at));
-    let mut suffix = 2;
-    while path.exists() {
-        path = directory.join(format!("{}-{suffix}.json", run.at));
-        suffix += 1;
-    }
     let text = serde_json::to_string_pretty(&run)?;
-    crate::asset::write_atomic(&path, &text)?;
-    Ok(path)
+    let mut suffix = 1;
+    loop {
+        let path = if suffix == 1 {
+            directory.join(format!("{}.json", run.at))
+        } else {
+            directory.join(format!("{}-{suffix}.json", run.at))
+        };
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(mut file) => {
+                use std::io::Write;
+                if let Err(error) = file
+                    .write_all(text.as_bytes())
+                    .and_then(|()| file.sync_all())
+                {
+                    let _ = fs::remove_file(&path);
+                    return Err(error).with_context(|| format!("writing {}", path.display()));
+                }
+                return Ok(path);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                suffix += 1;
+                if suffix > 10_000 {
+                    bail!("no free run record name in {}", directory.display());
+                }
+            }
+            Err(error) => {
+                return Err(error).with_context(|| format!("creating {}", path.display()));
+            }
+        }
+    }
 }
 
 /// Run records for an asset, newest first.
@@ -117,15 +143,13 @@ mod tests {
             body: "body".into(),
             modified: None,
             size: None,
-            fingerprint: 0,
+            fingerprint: crate::asset::Fingerprint::default(),
         }
     }
 
-    #[test]
-    fn records_and_lists_runs() {
-        let root = tempfile::tempdir().unwrap();
-        let run = RunRecord {
-            at: 10,
+    fn sample_run(at: u64) -> RunRecord {
+        RunRecord {
+            at,
             kind: Kind::Skill,
             name: "demo".into(),
             asset_path: "/tmp/demo/SKILL.md".into(),
@@ -142,7 +166,13 @@ mod tests {
             ttft_ms: Some(3),
             status: "completed".into(),
             error: None,
-        };
+        }
+    }
+
+    #[test]
+    fn records_and_lists_runs() {
+        let root = tempfile::tempdir().unwrap();
+        let run = sample_run(10);
         record(root.path(), &asset(), run.clone()).unwrap();
         let mut second = run.clone();
         second.at = 20;
@@ -151,5 +181,23 @@ mod tests {
         assert_eq!(runs.len(), 2);
         assert_eq!(runs[0].at, 20);
         assert_eq!(runs[1].at, 10);
+    }
+
+    #[test]
+    fn concurrent_records_with_the_same_timestamp_all_survive() {
+        let root = tempfile::tempdir().unwrap();
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                let root = root.path().to_path_buf();
+                let asset = asset();
+                std::thread::spawn(move || record(&root, &asset, sample_run(1234)).unwrap())
+            })
+            .collect();
+        let paths: std::collections::HashSet<PathBuf> = handles
+            .into_iter()
+            .map(|handle| handle.join().unwrap())
+            .collect();
+        assert_eq!(paths.len(), 8);
+        assert_eq!(list(root.path(), &asset()).unwrap().len(), 8);
     }
 }

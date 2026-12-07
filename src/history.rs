@@ -673,14 +673,12 @@ pub fn restore(
         if let Some(mode) = record.root_mode {
             set_mode(temporary.path(), Some(mode))?;
         }
-        if target.path.exists() {
-            if cfg.enabled {
-                let _ = snapshot_locked(root, &target.path, true, "before restore", cfg);
-            }
-            asset::trash_path(&target.path, trash).map_err(anyhow::Error::msg)?;
+        if target.path.exists() && cfg.enabled {
+            let _ = snapshot_locked(root, &target.path, true, "before restore", cfg);
         }
-        fs::rename(temporary.path(), &target.path)
-            .with_context(|| format!("moving restored snapshot into {}", target.path.display()))?;
+        replace_with_rollback(&target.path, trash, || {
+            fs::rename(temporary.path(), &target.path)
+        })?;
     } else {
         let file = record
             .files
@@ -697,17 +695,68 @@ pub fn restore(
         temporary.write_all(&bytes)?;
         temporary.flush()?;
         set_mode(temporary.path(), file.mode)?;
-        if target.path.exists() {
-            if cfg.enabled {
-                let _ = snapshot_locked(root, &target.path, false, "before restore", cfg);
-            }
-            asset::trash_path(&target.path, trash).map_err(anyhow::Error::msg)?;
+        if target.path.exists() && cfg.enabled {
+            let _ = snapshot_locked(root, &target.path, false, "before restore", cfg);
         }
-        temporary
-            .persist(&target.path)
-            .map_err(|error| error.error)?;
+        replace_with_rollback(&target.path, trash, || {
+            temporary
+                .persist(&target.path)
+                .map(|_| ())
+                .map_err(|error| error.error)
+        })?;
     }
     Ok(record)
+}
+
+/// Replace `destination` with whatever `install` puts there, trashing the old
+/// copy first and rolling it back when the install fails.
+fn replace_with_rollback<F>(destination: &Path, trash: &Path, install: F) -> Result<()>
+where
+    F: FnOnce() -> std::io::Result<()>,
+{
+    let previous = if destination.exists() {
+        Some(
+            asset::trash_path(destination, trash)
+                .map_err(anyhow::Error::msg)
+                .with_context(|| format!("moving {} to trash", destination.display()))?,
+        )
+    } else {
+        None
+    };
+    match install() {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            let rollback = restore_trashed(previous.as_deref(), destination);
+            let mut context = format!("replacing {}", destination.display());
+            if let Some(previous) = &previous {
+                context.push_str(&format!("; the previous copy is in {}", previous.display()));
+            }
+            if let Some(rollback) = rollback {
+                context.push_str(&format!("; rollback failed: {rollback}"));
+            }
+            Err(error).with_context(|| context)
+        }
+    }
+}
+
+/// Best-effort rollback of a trashed copy. Returns a message when the copy
+/// could not be put back.
+fn restore_trashed(previous: Option<&Path>, destination: &Path) -> Option<String> {
+    let previous = previous?;
+    if destination.exists() {
+        return Some(format!("{} already exists", destination.display()));
+    }
+    if fs::rename(previous, destination).is_ok() {
+        return None;
+    }
+    let copied = if previous.is_dir() {
+        asset::copy_tree(previous, destination).map(|_| ())
+    } else {
+        fs::copy(previous, destination)
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+    };
+    copied.err()
 }
 
 fn safe_relative(path: &str) -> Option<PathBuf> {
@@ -962,6 +1011,22 @@ mod tests {
             fs::read_to_string(sibling.join("SKILL.md")).unwrap(),
             "---\nname: other\n---\n\nsibling body\n"
         );
+    }
+
+    #[test]
+    fn failed_replace_restores_the_trashed_copy() {
+        let work = tempfile::tempdir().unwrap();
+        let destination = work.path().join("asset.md");
+        fs::write(&destination, "original").unwrap();
+        let trash = work.path().join("trash");
+        let missing = work.path().join("missing.md");
+
+        let error =
+            replace_with_rollback(&destination, &trash, || fs::rename(&missing, &destination))
+                .unwrap_err();
+        let message = format!("{error:#}");
+        assert!(message.contains("trash"), "{message}");
+        assert_eq!(fs::read_to_string(&destination).unwrap(), "original");
     }
 
     #[cfg(unix)]

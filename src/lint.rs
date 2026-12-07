@@ -253,7 +253,7 @@ pub fn lint(asset: &Asset, cfg: &LintCfg) -> Report {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::asset::{Asset, Kind};
+    use crate::asset::{Asset, Fingerprint, Kind};
     use std::collections::BTreeMap;
     use std::path::PathBuf;
     use std::time::SystemTime;
@@ -277,7 +277,7 @@ mod tests {
             body: body.into(),
             modified: Some(SystemTime::now()),
             size: Some(body.len() as u64),
-            fingerprint: 0,
+            fingerprint: Fingerprint::default(),
         }
     }
 

@@ -653,7 +653,7 @@ fn resolve_asset(cfg: &Config, query: &str, kind: Option<Kind>) -> Result<Asset>
         anyhow::bail!("multiple assets match `{query}`; narrow with --kind");
     }
 
-    let matcher = SkimMatcherV2::default();
+    let matcher = SkimMatcherV2::default().ignore_case();
     let ids = search::select(&report.assets, kind, query, SortMode::Kind, false, &matcher);
     match ids.as_slice() {
         [] => anyhow::bail!("no asset matches `{query}`"),
@@ -704,7 +704,7 @@ fn lint_command(
                 .map(|(index, _)| index)
                 .collect();
             if exact.is_empty() {
-                let matcher = SkimMatcherV2::default();
+                let matcher = SkimMatcherV2::default().ignore_case();
                 search::select(&report.assets, kind, query, SortMode::Kind, false, &matcher)
             } else {
                 exact
@@ -1198,20 +1198,6 @@ fn canonical_or(path: &Path) -> PathBuf {
     fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
-fn removal_target(asset: &Asset) -> PathBuf {
-    if asset.kind == Kind::Skill
-        && asset
-            .path
-            .file_name()
-            .is_some_and(|name| name == "SKILL.md")
-        && let Some(parent) = asset.path.parent()
-        && canonical_or(parent) != canonical_or(&config::expand_path(&asset.source))
-    {
-        return parent.to_path_buf();
-    }
-    asset.path.clone()
-}
-
 fn remove_asset(cfg: &Config, query: Option<&str>, kind: Option<Kind>, purge: bool) -> Result<()> {
     let report = asset::scan(&cfg.sources, &cfg.behavior);
     for warning in &report.warnings {
@@ -1318,7 +1304,7 @@ fn remove_asset(cfg: &Config, query: Option<&str>, kind: Option<Kind>, purge: bo
 }
 
 fn remove_selected(cfg: &Config, asset: &Asset, purge: bool) -> Result<()> {
-    let target = removal_target(asset);
+    let target = asset.removal_target();
     let trashed = if purge || !cfg.behavior.trash {
         if target.is_dir() {
             fs::remove_dir_all(&target)
@@ -1502,7 +1488,7 @@ fn list_assets(
     for warning in &report.warnings {
         eprintln!("warning: {warning}");
     }
-    let matcher = SkimMatcherV2::default();
+    let matcher = SkimMatcherV2::default().ignore_case();
     let indices = search::select(&report.assets, kind, query, sort, content, &matcher);
 
     if json {

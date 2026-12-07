@@ -9,6 +9,7 @@ use std::fs;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -183,6 +184,17 @@ pub fn install_with_progress(
     request: &Request,
     progress: &mut dyn FnMut(Progress),
 ) -> Result<Installed> {
+    install_with_progress_and_cancel(request, progress, &AtomicBool::new(false))
+}
+
+/// Like [`install_with_progress`], but aborts at the next checkpoint once
+/// `cancel` is set. The temporary clone is always cleaned up.
+pub fn install_with_progress_and_cancel(
+    request: &Request,
+    progress: &mut dyn FnMut(Progress),
+    cancel: &AtomicBool,
+) -> Result<Installed> {
+    check_cancel(cancel)?;
     let parsed = parse_url(&request.url)?;
     let reference = request
         .reference
@@ -209,7 +221,9 @@ pub fn install_with_progress(
         reference.as_deref(),
         workspace.path(),
         progress,
+        cancel,
     )?;
+    check_cancel(cancel)?;
     let repo_root = workspace.path();
     let clone_bytes = WalkDir::new(repo_root)
         .into_iter()
@@ -277,41 +291,51 @@ pub fn install_with_progress(
     } else {
         request.dest.join(format!("{name}.md"))
     };
-    if let Some(parent) = destination.parent() {
-        fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+    let parent = destination
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+    if destination.exists() && !request.force {
+        bail!(
+            "{} already exists; pass --force to replace it (the old copy is moved to trash)",
+            destination.display()
+        );
     }
-    if destination.exists() {
-        if !request.force {
-            bail!(
-                "{} already exists; pass --force to replace it (the old copy is moved to trash)",
-                destination.display()
-            );
-        }
-        let trash = request.trash_dir.clone().unwrap_or_else(config::data_dir);
-        asset::trash_path(&destination, &trash).map_err(anyhow::Error::msg)?;
-    }
+    check_cancel(cancel)?;
 
     progress(Progress {
         phase: Phase::Copy,
         percent: None,
         detail: format!("copying to {}", destination.display()),
     });
+    let trash = request.trash_dir.clone().unwrap_or_else(config::data_dir);
     let files = if is_skill {
-        asset::copy_tree(&source, &destination).map_err(anyhow::Error::msg)?
+        let staging = tempfile::Builder::new()
+            .prefix(".arsenal-install-")
+            .tempdir_in(parent)
+            .with_context(|| format!("creating a staging directory in {}", parent.display()))?;
+        let files = asset::copy_tree(&source, staging.path()).map_err(anyhow::Error::msg)?;
+        if !staging.path().join("SKILL.md").is_file() {
+            bail!(
+                "copied skill is missing SKILL.md at {}",
+                destination.display()
+            );
+        }
+        check_cancel(cancel)?;
+        replace_destination(staging.path(), &destination, &trash)?;
+        files
     } else {
         if fs::symlink_metadata(&source).is_ok_and(|metadata| metadata.file_type().is_symlink()) {
             bail!("`{}` is a symbolic link", source.display());
         }
-        fs::copy(&source, &destination).with_context(|| format!("copying {}", source.display()))?;
+        let temporary = tempfile::NamedTempFile::new_in(parent)
+            .with_context(|| format!("creating a staging file in {}", parent.display()))?;
+        fs::copy(&source, temporary.path())
+            .with_context(|| format!("copying {}", source.display()))?;
+        replace_file(temporary, &destination, &trash)?;
         1
     };
-
-    if is_skill && !destination.join("SKILL.md").is_file() {
-        bail!(
-            "copied skill is missing SKILL.md at {}",
-            destination.display()
-        );
-    }
 
     progress(Progress {
         phase: Phase::Done,
@@ -324,6 +348,63 @@ pub fn install_with_progress(
         name,
         files,
     })
+}
+
+/// Atomically replace `destination` with a staged directory: the old copy is
+/// only trashed once the new one is fully staged, and restored on failure.
+fn replace_destination(staged: &Path, destination: &Path, trash: &Path) -> Result<()> {
+    let previous = trash_existing(destination, trash)?;
+    if let Err(error) = fs::rename(staged, destination) {
+        restore_trashed(previous, destination);
+        return Err(error).with_context(|| format!("installing {}", destination.display()));
+    }
+    Ok(())
+}
+
+/// Same transaction for a flat Markdown file staged as a temp file.
+fn replace_file(
+    temporary: tempfile::NamedTempFile,
+    destination: &Path,
+    trash: &Path,
+) -> Result<()> {
+    let previous = trash_existing(destination, trash)?;
+    match temporary.persist(destination) {
+        Ok(_) => Ok(()),
+        Err(error) => {
+            restore_trashed(previous, destination);
+            Err(error.error).with_context(|| format!("installing {}", destination.display()))
+        }
+    }
+}
+
+fn trash_existing(destination: &Path, trash: &Path) -> Result<Option<PathBuf>> {
+    if !destination.exists() {
+        return Ok(None);
+    }
+    asset::trash_path(destination, trash)
+        .map(Some)
+        .map_err(anyhow::Error::msg)
+        .with_context(|| format!("moving {} to trash", destination.display()))
+}
+
+fn restore_trashed(previous: Option<PathBuf>, destination: &Path) {
+    let Some(previous) = previous else {
+        return;
+    };
+    if destination.exists() {
+        return;
+    }
+    if fs::rename(&previous, destination).is_ok() {
+        return;
+    }
+    let restored = if previous.is_dir() {
+        asset::copy_tree(&previous, destination).map(|_| ())
+    } else {
+        fs::copy(&previous, destination)
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+    };
+    let _ = restored;
 }
 
 fn requested_or(requested: &Option<String>, fallback: String) -> String {
@@ -397,8 +478,10 @@ fn clone_repo(
     reference: Option<&str>,
     destination: &Path,
     progress: &mut dyn FnMut(Progress),
+    cancel: &AtomicBool,
 ) -> Result<()> {
-    if let Err(error) = attempt_shallow_clone(url, reference, destination, progress) {
+    if let Err(error) = attempt_shallow_clone(url, reference, destination, progress, cancel) {
+        check_cancel(cancel)?;
         if reference.is_none() {
             return Err(error);
         }
@@ -411,7 +494,8 @@ fn clone_repo(
             percent: None,
             detail: "retrying with a full clone".into(),
         });
-        run_clone_command(url, None, None, destination, progress)?;
+        run_clone_command(url, None, None, destination, progress, cancel)?;
+        check_cancel(cancel)?;
         let reference = reference.expect("checked above");
         let mut checkout = Command::new("git");
         checkout
@@ -425,15 +509,24 @@ fn clone_repo(
         let mut child = checkout
             .spawn()
             .with_context(|| format!("checking out `{reference}`"))?;
-        let status = match child
-            .wait_timeout(Duration::from_secs(60))
-            .context("waiting for `git checkout`")?
-        {
-            Some(status) => status,
-            None => {
+        let started = Instant::now();
+        let status = loop {
+            if cancel.load(Ordering::Relaxed) {
                 let _ = child.kill();
                 let _ = child.wait();
-                bail!("git checkout timed out for `{url}`");
+                bail!("install cancelled");
+            }
+            match child
+                .wait_timeout(Duration::from_millis(100))
+                .context("waiting for `git checkout`")?
+            {
+                Some(status) => break status,
+                None if started.elapsed() > Duration::from_secs(60) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    bail!("git checkout timed out for `{url}`");
+                }
+                None => {}
             }
         };
         if !status.success() {
@@ -448,8 +541,16 @@ fn attempt_shallow_clone(
     reference: Option<&str>,
     destination: &Path,
     progress: &mut dyn FnMut(Progress),
+    cancel: &AtomicBool,
 ) -> Result<()> {
-    run_clone_command(url, Some("1"), reference, destination, progress)
+    run_clone_command(url, Some("1"), reference, destination, progress, cancel)
+}
+
+fn check_cancel(cancel: &AtomicBool) -> Result<()> {
+    if cancel.load(Ordering::Relaxed) {
+        bail!("install cancelled");
+    }
+    Ok(())
 }
 
 fn run_clone_command(
@@ -458,6 +559,7 @@ fn run_clone_command(
     reference: Option<&str>,
     destination: &Path,
     progress: &mut dyn FnMut(Progress),
+    cancel: &AtomicBool,
 ) -> Result<()> {
     const CLONE_TIMEOUT: Duration = Duration::from_secs(300);
     let mut command = Command::new("git");
@@ -498,6 +600,12 @@ fn run_clone_command(
     let status = loop {
         while let Ok(progress_event) = receiver.try_recv() {
             progress(progress_event);
+        }
+        if cancel.load(Ordering::Relaxed) {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = reader.join();
+            bail!("install cancelled");
         }
         if last_size_check.elapsed() >= Duration::from_secs(1) {
             last_size_check = Instant::now();
@@ -1001,6 +1109,72 @@ mod tests {
             .filter_map(Result::ok)
             .any(|entry| entry.file_name() == "demo");
         assert!(trash);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_forced_install_keeps_the_existing_destination() {
+        let repo = repo_with(&[(
+            "skills/demo/SKILL.md",
+            "---\nname: demo\ndescription: new\n---\n",
+        )]);
+        std::os::unix::fs::symlink("/etc/hosts", repo.path().join("skills/demo/leak")).unwrap();
+        for args in [
+            ["add", "-A"].as_slice(),
+            ["commit", "--quiet", "-m", "link"].as_slice(),
+        ] {
+            let status = Command::new("git")
+                .arg("-C")
+                .arg(repo.path())
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(status.success());
+        }
+
+        let dest = tempfile::tempdir().unwrap();
+        let existing = dest.path().join("demo");
+        fs::create_dir_all(&existing).unwrap();
+        fs::write(existing.join("SKILL.md"), "old").unwrap();
+
+        let mut request = request(
+            &format!("file://{}/", repo.path().display()),
+            Kind::Skill,
+            dest.path(),
+        );
+        request.subdir = Some("skills/demo".into());
+        request.force = true;
+        request.trash_dir = Some(dest.path().join("data"));
+        let error = install(&request).unwrap_err().to_string();
+        assert!(error.contains("symbolic link"), "{error}");
+        assert_eq!(
+            fs::read_to_string(existing.join("SKILL.md")).unwrap(),
+            "old"
+        );
+    }
+
+    #[test]
+    fn cancelling_stops_the_install_and_keeps_the_destination_clean() {
+        let repo = repo_with(&[("SKILL.md", "---\nname: demo\ndescription: x\n---\n")]);
+        let dest = tempfile::tempdir().unwrap();
+        let request = request(
+            &format!("file://{}/", repo.path().display()),
+            Kind::Skill,
+            dest.path(),
+        );
+        let cancel = AtomicBool::new(false);
+        let result = install_with_progress_and_cancel(
+            &request,
+            &mut |progress| {
+                if progress.phase == Phase::Clone {
+                    cancel.store(true, Ordering::Relaxed);
+                }
+            },
+            &cancel,
+        );
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains("cancelled"), "{error}");
+        assert!(!dest.path().join("demo").exists());
     }
 
     #[test]
