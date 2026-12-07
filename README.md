@@ -10,6 +10,29 @@ source roots you configure.
 
 ![Arsenal TUI](images/layout.jpg)
 
+## Documentation
+
+| Document | What it covers |
+| --- | --- |
+| [Architecture](docs/architecture.md) | Module map, TUI state machine, data model, storage layout, and the scan, search, lint, history, install, and transfer pipelines |
+| [MCP server](docs/mcp.md) | JSON-RPC protocol, tools and resources, security boundaries, limits |
+| [Development](docs/development.md) | Repository layout, reading order, testing, CI, release, and extension guides |
+| [Distribution](packaging/README.md) | Release assets, npm/Bun launcher, publishing |
+
+How the pieces fit together:
+
+```mermaid
+flowchart LR
+    You["You"] --> TUI["TUI"]
+    Agent["AI agent"] --> MCP["MCP server"]
+    Scripts["Scripts · CI"] --> CLI["CLI"]
+    TUI --> Core["Shared core<br/>scan · search · lint · history · install · transfer"]
+    MCP --> Core
+    CLI --> Core
+    Core --> Files[("Markdown assets<br/>in source roots")]
+    Core --> Data[("Data directory<br/>trash · history · runs · exports")]
+```
+
 ## Install
 
 ### Bun or npm
@@ -131,7 +154,9 @@ requires a destination when several sources exist.
 ## Keymaps
 
 Vim-style sequences are supported (`g g` is a sequence, not two independent
-keys). Every binding is remappable.
+keys). Bindings are remappable with `g k` or `[keys]`; a few navigation keys
+(arrows, `home`/`end`/page keys, `backspace`, `ctrl-left`/`ctrl-right`, `esc`)
+are currently hard-coded in Normal mode.
 
 | Key | Action |
 | --- | --- |
@@ -413,7 +438,9 @@ arsenal config validate
 `arsenal mcp` runs a [Model Context Protocol](https://modelcontextprotocol.io)
 server over stdio, so an agent can inspect and change the same assets the TUI
 manages. It uses the same configuration, `--root` overrides, and source roots;
-stdout carries JSON-RPC only and warnings go to stderr.
+stdout carries JSON-RPC only and warnings go to stderr. See
+[docs/mcp.md](docs/mcp.md) for protocol details, the full tool list, and
+security boundaries.
 
 MCP is stricter than the CLI about filesystem boundaries: `export_asset` may
 only write inside a configured source or the Arsenal exports directory
@@ -574,9 +601,14 @@ cargo run
 
 The repository has two CI workflows:
 
-- `ci.yml` — format, clippy, tests, release build, and packaging checks.
+- `ci.yml` — format, clippy, tests, release build, and packaging checks on
+  Ubuntu; `cargo check` on macOS and Windows; an MSRV (1.88) check; and
+  `cargo audit` for dependency advisories.
 - `release-bun.yml` — tag-triggered binary build, GitHub release, and Bun/npm
   publish.
+
+See [docs/development.md](docs/development.md) for the repository layout,
+testing strategy, release pipeline, and extension guides.
 
 ## License
 
