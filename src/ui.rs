@@ -9,6 +9,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::app::{App, Focus, FormField, InstallField, Mode, SourceField, TextInput, View};
 use crate::asset::{Kind, format_age, format_size};
+use crate::bundled;
 use crate::config::{Level, ResolvedTheme};
 use crate::install::Phase;
 use crate::keys::Action;
@@ -354,7 +355,7 @@ fn kind_tabs(f: &mut Frame, area: Rect, app: &App, theme: &ResolvedTheme) {
     }
     entries.push((
         if compact { "SRC" } else { "SOURCES" }.to_string(),
-        app.cfg.sources.len(),
+        app.source_total(),
         theme.accent,
     ));
 
@@ -423,7 +424,7 @@ fn contrast_fg(color: Color) -> Color {
 
 fn header(f: &mut Frame, area: Rect, app: &App, theme: &ResolvedTheme) {
     let right_text = if app.view == View::Sources {
-        format!("{}/{} sources ", app.source_count(), app.cfg.sources.len())
+        format!("{}/{} sources ", app.source_count(), app.source_total())
     } else {
         format!("{}/{} assets ", app.filtered.len(), app.assets.len())
     };
@@ -481,7 +482,7 @@ fn source_list(f: &mut Frame, area: Rect, app: &mut App, theme: &ResolvedTheme) 
                 Style::new().fg(theme.accent).add_modifier(Modifier::BOLD),
             ),
             Span::styled(
-                format!("{} ", app.cfg.sources.len()),
+                format!("{} ", app.source_total()),
                 Style::new().fg(theme.muted),
             ),
         ]));
@@ -1590,11 +1591,18 @@ fn bundled_modal(f: &mut Frame, area: Rect, app: &App, theme: &ResolvedTheme) {
         if !selected {
             style = style.fg(theme.muted);
         }
+        let badge = format!(" {} ", destination.status.as_str());
+        let badge_color = match destination.status {
+            bundled::BundledStatus::Current => theme.success,
+            bundled::BundledStatus::Outdated => theme.warning,
+            bundled::BundledStatus::Missing => theme.muted,
+        };
+        let label_budget = (inner.width as usize).saturating_sub(badge.width());
         lines.push(Line::from(vec![
-            Span::styled(truncate_width(&label, inner.width as usize), style),
+            Span::styled(truncate_width(&label, label_budget), style),
             Span::styled(
-                if destination.exists { "  ok" } else { "" },
-                Style::new().fg(theme.success),
+                badge,
+                Style::new().fg(badge_color).add_modifier(Modifier::BOLD),
             ),
         ]));
     }
@@ -1602,7 +1610,7 @@ fn bundled_modal(f: &mut Frame, area: Rect, app: &App, theme: &ResolvedTheme) {
     let message = state
         .error
         .clone()
-        .unwrap_or_else(|| "enter installs into the highlighted integration".into());
+        .unwrap_or_else(|| "enter installs/updates · f forces reinstall · esc closes".into());
     lines.push(Line::from(Span::styled(
         truncate_width(&message, inner.width as usize),
         Style::new()

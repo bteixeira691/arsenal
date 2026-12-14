@@ -61,6 +61,10 @@ arsenal list --json | jq                 # scriptable, no TUI
 
 arsenal install https://github.com/anthropics/skills/tree/main/skills/pdf
 arsenal remove pdf                       # move an asset to the trash
+arsenal suggest "deploy a service"       # rank skills for a prompt
+arsenal new skill incident-runbook --description "Incident response"
+arsenal duplicates                       # find identical assets
+arsenal sync incident-runbook --integration claude --dry-run
 arsenal mcp                              # expose assets to an agent over MCP
 arsenal uninstall                        # remove Arsenal itself
 ```
@@ -75,17 +79,37 @@ a meta-skill that routes each prompt to the installed skills that improve the
 result. The skill is embedded in the Arsenal binary: on first launch Arsenal
 opens an integration picker so you can install it into OMP, Claude Code,
 OpenCode, Codex, Pi, Gemini CLI, or Agents. Reopen the picker anytime with
-`:bundled`, or install from the shell:
+`:bundled` or `arsenal setup`, or install from the shell:
+
+```mermaid
+flowchart TD
+    A["First run · arsenal setup · :bundled"] --> B["Choose integration: OMP, Claude Code, OpenCode, Codex, Pi, Gemini CLI, Agents"]
+    B --> C["Install discovery-skills into the chosen skills root"]
+    C --> D["Agent receives a user prompt"]
+    D --> E["Rank installed assets with suggest_skills · arsenal suggest · harness skill catalog"]
+    E -->|matches| F["Read matched skill via skill://NAME and follow it"]
+    E -->|no match| G["Answer without a skill"]
+```
 
 ```sh
 arsenal bundled --integration claude
+arsenal bundled --integration pi --integration codex
+arsenal bundled --integration all
 arsenal bundled --integration pi --force
 arsenal bundled --dest ~/.custom/skills
+arsenal bundled --list                   # show destinations and status
+arsenal bundled --status                 # missing, current, or outdated
 # or from a checkout
 arsenal import ./skills/discovery-skills --integration codex
 ```
 
-`install` and `import` also accept `--integration <id>` instead of `--dest`.
+`bundled`, `install`, and `import` accept `--integration <id>` instead of
+`--dest`; `--integration` is repeatable and the special id `all` targets every
+integration that supports the asset's kind. `--dest` cannot be combined with
+`--integration`. `arsenal bundled --list` and `--status` report each
+destination as `missing`, `current`, or `outdated`; `--json` is available for
+scripting. Installing updates an `outdated` copy automatically; use `--force`
+to reinstall a `current` copy.
 
 ## Integrations
 
@@ -99,17 +123,21 @@ install/create forms.
 | Claude Code | `~/.claude` | `./.claude` | skills, agents, commands, rules |
 | OpenCode | `~/.config/opencode` | `./.opencode` | skills, agents, commands |
 | Codex | `~/.codex` | `./.codex` | skills |
-| Pi | `~/.pi/agent` | `./.pi` | skills |
+| Pi | `~/.pi/agent` | `./.pi` | skills, commands |
 | Gemini CLI | `~/.gemini` | `./.gemini` | skills |
 | Agents | `~/.agents`, `~/.agent` | `./.agents`, `./.agent` | skills, agents, commands, rules |
 | GitHub | — | `./.github` | skills |
 
 Each root uses the tool's normal `<kind>s/` layout, for example
-`~/.config/opencode/skills/<name>/SKILL.md`.
+`~/.config/opencode/skills/<name>/SKILL.md`. Pi commands are stored under its
+`prompts` directory: `~/.pi/agent/prompts` for the user root and `./.pi/prompts`
+for the project root (skills use `skills`).
 
 Integration ids (`omp`, `claude`, `opencode`, `codex`, `pi`, `gemini`,
 `agents`) select a destination with `--integration` on `install`, `import`,
-and `bundled`.
+and `bundled`. Pass `--integration` more than once to target several
+integrations, or use `--integration all` to target every matching integration;
+`--dest` remains mutually exclusive with `--integration`.
 
 When more than one destination exists, the create and install forms start at
 `choose integration`; select the target with `←`/`→` before submitting. With one
@@ -225,9 +253,13 @@ lines are underlined.
 Press `i` or run:
 
 ```sh
-arsenal install <URL|owner/repo> [--kind KIND] [--dest PATH]
+arsenal install <URL|owner/repo> [--kind KIND]
+                [--integration ID | --dest PATH]
                 [--name NAME] [--ref REF] [--subdir PATH] [--force]
 ```
+
+`--integration` is repeatable and also accepts `all`; it cannot be combined
+with `--dest`.
 
 GitHub `tree/<ref>/<path>` and `blob/<ref>/<path>` URLs work, as do `owner/repo`
 and git/ssh/file URLs.
@@ -239,9 +271,30 @@ and git/ssh/file URLs.
 - The TUI shows clone/copy progress and closes automatically on success.
 - `--force` replaces an existing destination by moving the old copy to trash.
 
-## Creating assets
+## Suggesting, creating, and editing assets
 
-Press `a` or use `:new agent`:
+Rank the assets that best match a prompt:
+
+```sh
+arsenal suggest "review this diff" --kind skill --limit 5
+arsenal suggest deploy --kind command --json
+```
+
+`--kind` defaults to `skill` and `--limit` to `5`; `--json` emits structured
+suggestions with their score and matched terms.
+
+Create an asset from the shell without opening the TUI:
+
+```sh
+arsenal new skill incident-runbook --description "Incident response" \
+  --integration claude
+arsenal new command deploy --dest ~/.config/opencode/commands --json
+```
+
+`new` accepts `--integration ID` or `--dest PATH`, but not both. Edit an
+existing asset from the shell with `arsenal edit <ASSET> [--kind KIND]`.
+
+Press `a` or use `:new agent` in the TUI:
 
 ```text
 ╭ New skill ─────────────────────────────────────────────╮
@@ -256,6 +309,30 @@ Press `a` or use `:new agent`:
 `tab`/`shift-tab` move between fields, `←`/`→` change kind and destination, and
 `enter` writes the scaffold and selects it. Existing files are never
 overwritten.
+
+## Duplicates and syncing
+
+Find assets with identical content across sources:
+
+```sh
+arsenal duplicates [--kind KIND] [--json]
+```
+
+Sync an asset to one or more destinations:
+
+```sh
+arsenal sync deploy --kind skill --integration claude
+arsenal sync deploy --kind skill --integration claude --integration omp
+arsenal sync deploy --kind skill --dest ~/.custom/skills --dry-run --json
+arsenal sync deploy --kind skill --integration claude --on-conflict rename
+arsenal sync deploy --kind skill --from ~/.omp/agent/skills/deploy --integration pi
+```
+
+`--integration` and `--dest` are repeatable and may be combined; duplicate
+target roots are deduplicated. When duplicate asset names exist across roots,
+`--from PATH` selects the authoritative source. Conflicts default to `skip`;
+`--on-conflict` chooses `skip`, `overwrite`, or `rename`, and `--dry-run`
+reports the plan without writing.
 
 ## Removing assets and Arsenal
 
@@ -398,24 +475,39 @@ arsenal sources remove ~/extra-skills
 Sources added this way are stored in `config.sources.toml` next to the main
 config; `config.toml` is not rewritten.
 
+By default the Sources view hides missing labeled integration roots. Set
+`[behavior].show_missing_sources = true` to show them; custom missing paths are
+always shown.
+
 ## CLI
 
 ```text
 arsenal [--config PATH] [--root KIND=PATH]... [--query QUERY]
 arsenal list [--json] [--kind KIND] [--sort MODE] [--content]
-arsenal install <URL|owner/repo> [--kind KIND] [--dest PATH]
-                [--integration ID] [--name NAME] [--ref REF]
+arsenal install <URL|owner/repo> [--kind KIND]
+                [--integration ID... | --dest PATH] [--name NAME] [--ref REF]
                 [--subdir PATH] [--force]
 arsenal remove [NAME|PATH] [--kind KIND] [--purge]
+arsenal suggest <PROMPT>... [--kind KIND] [--limit N] [--json]
+arsenal new <KIND> <NAME> [--description TEXT]
+             [--integration ID | --dest PATH] [--json]
+arsenal edit <ASSET> [--kind KIND]
+arsenal duplicates [--kind KIND] [--json]
+arsenal sync <ASSET> [--kind KIND] [--from PATH] [--integration ID...]
+             [--dest PATH...] [--on-conflict skip|overwrite|rename]
+             [--dry-run] [--json]
 arsenal lint [QUERY] [--kind KIND] [--json] [--strict]
 arsenal history <ASSET> [--kind KIND] [--json]
 arsenal diff <ASSET> [--kind KIND] [--from N] [--to N]
 arsenal restore <ASSET> --version N [--kind KIND]
 arsenal export <ASSET> [--to PATH] [--format zip|dir] [--force]
-arsenal import <PATH> [--kind KIND] [--dest PATH] [--integration ID]
+arsenal import <PATH> [--kind KIND]
+                [--integration ID... | --dest PATH]
                 [--on-conflict skip|overwrite|rename] [--dry-run]
                 [--allow-invalid] [--json]
-arsenal bundled [--integration ID] [--dest PATH] [--force] [--json]
+arsenal bundled [--integration ID... | --dest PATH] [--list] [--status]
+                [--force] [--json]
+arsenal setup
 arsenal test <ASSET> --message TEXT [--model ID] [--arg KEY=VALUE]...
                 [--json] [--no-stream]
 arsenal runs <ASSET> [--kind KIND] [--json]
@@ -487,20 +579,23 @@ Tools:
 | --- | --- |
 | `list_assets` | Filter by kind, fuzzy query, `#tag`, or body content |
 | `read_asset` | Read Markdown, metadata, and a skill's file list |
-| `create_asset` | Scaffold or write a new asset in a configured root |
+| `create_asset` | Scaffold or write a new asset in a configured root (`integration` supported) |
 | `write_asset` | Replace an existing asset's full Markdown document |
 | `delete_asset` | Move an asset to the trash, or `purge` it |
-| `install_asset` | Clone a GitHub/git asset into a configured root |
+| `install_asset` | Clone a GitHub/git asset into a configured root (`integration` supported) |
+| `suggest_skills` | Rank skills matching a prompt, with scores and matched terms |
+| `list_duplicates` | Find assets with identical content across sources |
+| `sync_asset` | Sync an asset to integrations or destinations with conflict handling |
 | `lint_asset` | Validate an asset and return diagnostics |
 | `list_versions` | Snapshot history for an asset |
 | `diff_version` | Unified diff between snapshots or the working tree |
 | `restore_version` | Restore a snapshot (current state is trashed) |
 | `export_asset` | Export an asset as zip or directory |
-| `import_asset` | Import from a directory, Markdown file, or zip |
+| `import_asset` | Import from a directory, Markdown file, or zip (`integration` supported) |
 | `test_asset` | Run a skill test and record metrics |
 | `list_test_runs` | Recorded test runs for an asset |
 | `list_sources` | Show configured roots, kinds, and existence |
-| `server_health` | Version, protocol, source status, asset counts, warnings |
+| `server_health` | Version, protocol, source status, asset counts, bundled skill installations, warnings |
 
 Health checks:
 
@@ -543,6 +638,7 @@ content = false              # search bodies by default
 scan_depth = 4
 confirm_delete = true
 trash = true                 # move deletes to the trash directory
+show_missing_sources = false # hide missing labeled integration roots in Sources
 
 [lint]
 max_name = 64

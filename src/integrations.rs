@@ -18,6 +18,23 @@ pub struct Integration {
     pub kinds: &'static [Kind],
 }
 
+impl Integration {
+    /// Subdirectory for `kind` under each user/project base, or `None` when
+    /// this integration does not support that asset kind.
+    pub fn dir_for(&self, kind: Kind) -> Option<&'static str> {
+        if !self.kinds.contains(&kind) {
+            return None;
+        }
+        match (self.id, kind) {
+            // Pi prompt templates live in `prompts/` rather than `commands/`;
+            // their YAML frontmatter (`description`, `argument-hint`) and
+            // Markdown body are compatible with Arsenal Command lint.
+            ("pi", Kind::Command) => Some("prompts"),
+            _ => Some(kind.plural()),
+        }
+    }
+}
+
 pub const INTEGRATIONS: &[Integration] = &[
     Integration {
         id: "omp",
@@ -52,7 +69,7 @@ pub const INTEGRATIONS: &[Integration] = &[
         name: "Pi",
         user_bases: &["~/.pi/agent"],
         project_bases: &["./.pi"],
-        kinds: &[Kind::Skill],
+        kinds: &[Kind::Skill, Kind::Command],
     },
     Integration {
         id: "gemini",
@@ -99,8 +116,28 @@ pub fn ids() -> String {
         .join(", ")
 }
 
-/// Every configured integration root, as a labeled source.
+/// Every documented integration root, as a labeled source.
 pub fn sources() -> Vec<Source> {
+    sources_for_base(|_| true)
+}
+
+/// Integration roots whose base directory exists on disk, as a labeled source.
+/// Used for default configuration so a fresh install does not list absent tools.
+pub fn existing_sources() -> Vec<Source> {
+    sources()
+        .into_iter()
+        .filter(|source| {
+            let base = source
+                .path
+                .rsplit_once('/')
+                .map(|(base, _)| base)
+                .unwrap_or(&source.path);
+            crate::config::expand_path(base).is_dir()
+        })
+        .collect()
+}
+
+fn sources_for_base(mut include_base: impl FnMut(&str) -> bool) -> Vec<Source> {
     let mut sources = Vec::new();
     for integration in INTEGRATIONS {
         for base in integration
@@ -108,8 +145,14 @@ pub fn sources() -> Vec<Source> {
             .iter()
             .chain(integration.project_bases.iter())
         {
+            if !include_base(base) {
+                continue;
+            }
             for kind in integration.kinds {
-                let mut source = Source::new(*kind, format!("{}/{}", base, kind.plural()));
+                let Some(dir) = integration.dir_for(*kind) else {
+                    continue;
+                };
+                let mut source = Source::new(*kind, format!("{base}/{dir}"));
                 source.label = Some(integration.name.to_string());
                 sources.push(source);
             }
@@ -162,7 +205,10 @@ pub fn roots() -> Vec<IntegrationRoot> {
             .chain(integration.project_bases.iter())
         {
             for kind in integration.kinds {
-                let path = crate::config::expand_path(&format!("{}/{}", base, kind.plural()));
+                let Some(dir) = integration.dir_for(*kind) else {
+                    continue;
+                };
+                let path = crate::config::expand_path(&format!("{base}/{dir}"));
                 let exists = path.is_dir();
                 roots.push(IntegrationRoot {
                     integration: *integration,
@@ -215,17 +261,62 @@ mod tests {
     }
 
     #[test]
-    fn pi_integration_supports_user_and_project_skills() {
+    fn pi_integration_supports_user_and_project_skills_and_prompts() {
         let pi = find("pi").unwrap();
         assert_eq!(pi.name, "Pi");
         assert_eq!(pi.user_bases, &["~/.pi/agent"]);
         assert_eq!(pi.project_bases, &["./.pi"]);
         assert!(pi.kinds.contains(&Kind::Skill));
+        assert!(pi.kinds.contains(&Kind::Command));
+        assert_eq!(pi.dir_for(Kind::Skill), Some("skills"));
+        assert_eq!(pi.dir_for(Kind::Command), Some("prompts"));
+        assert_eq!(pi.dir_for(Kind::Rule), None);
         assert!(sources().iter().any(|source| {
             source.kind == Kind::Skill
                 && source.path == "~/.pi/agent/skills"
                 && source.label.as_deref() == Some("Pi")
         }));
+        assert!(sources().iter().any(|source| {
+            source.kind == Kind::Command
+                && source.path == "~/.pi/agent/prompts"
+                && source.label.as_deref() == Some("Pi")
+        }));
+        assert!(roots().iter().any(|root| {
+            root.integration.id == "pi"
+                && root.kind == Kind::Command
+                && root.path.ends_with(".pi/agent/prompts")
+        }));
+    }
+
+    #[test]
+    fn existing_sources_include_only_present_bases() {
+        let filtered = sources_for_base(|base| base == "~/.pi/agent");
+        assert!(!filtered.is_empty());
+        assert!(
+            filtered
+                .iter()
+                .all(|source| source.path.starts_with("~/.pi/agent/"))
+        );
+        assert!(
+            filtered
+                .iter()
+                .any(|source| source.path == "~/.pi/agent/prompts")
+        );
+        let existing = existing_sources();
+        for integration in INTEGRATIONS {
+            for base in integration
+                .user_bases
+                .iter()
+                .chain(integration.project_bases.iter())
+            {
+                let should_exist = crate::config::expand_path(base).is_dir();
+                let present = existing.iter().any(|source| {
+                    source.label.as_deref() == Some(integration.name)
+                        && source.path.starts_with(&format!("{base}/"))
+                });
+                assert_eq!(present, should_exist, "base {base}");
+            }
+        }
     }
 
     #[test]

@@ -1148,6 +1148,10 @@ impl App {
         self.set_status(format!("Importing {display_path}"), Level::Info);
     }
 
+    fn source_visible(&self, source: &Source, resolved: &Path) -> bool {
+        self.cfg.behavior.show_missing_sources || source.label.is_none() || resolved.is_dir()
+    }
+
     pub fn source_rows(&self) -> Vec<SourceRow> {
         let terms: Vec<String> = self
             .query
@@ -1158,6 +1162,10 @@ impl App {
         for (index, source) in self.cfg.sources.iter().enumerate() {
             let display = source.display();
             let resolved = source.resolved();
+            if !self.source_visible(source, &resolved) {
+                continue;
+            }
+            let exists = resolved.is_dir();
             let haystack = format!(
                 "{} {} {} {}",
                 display,
@@ -1174,7 +1182,7 @@ impl App {
                 kind: source.kind,
                 path: source.path.clone(),
                 resolved,
-                exists: source.resolved().is_dir(),
+                exists,
                 assets: self
                     .assets
                     .iter()
@@ -1198,6 +1206,15 @@ impl App {
 
     pub fn source_count(&self) -> usize {
         self.source_rows().len()
+    }
+
+    /// Visible sources before the source search query is applied.
+    pub fn source_total(&self) -> usize {
+        self.cfg
+            .sources
+            .iter()
+            .filter(|source| self.source_visible(source, &source.resolved()))
+            .count()
     }
 
     pub fn selected_source(&self) -> Option<SourceRow> {
@@ -1327,10 +1344,7 @@ impl App {
 
     pub fn open_bundled(&mut self) {
         let destinations = bundled::skill_destinations();
-        let selected = destinations
-            .iter()
-            .position(|destination| destination.exists)
-            .unwrap_or(0);
+        let selected = Self::bundled_selection(&destinations);
         self.bundled = Some(BundledState {
             destinations,
             selected,
@@ -1364,11 +1378,24 @@ impl App {
                 }
             }
             KeyCode::Enter | KeyCode::Char('f') => {
-                let force = key.code == KeyCode::Char('f');
                 let Some(destination) = state.destinations.get(state.selected).cloned() else {
                     state.error = Some("No integrations available.".into());
                     self.bundled = Some(state);
                     return;
+                };
+                let force = if key.code == KeyCode::Char('f') {
+                    true
+                } else {
+                    match destination.status {
+                        bundled::BundledStatus::Current => {
+                            state.error =
+                                Some("Already up to date — press f to force reinstall.".into());
+                            self.bundled = Some(state);
+                            return;
+                        }
+                        bundled::BundledStatus::Outdated => true,
+                        bundled::BundledStatus::Missing => false,
+                    }
                 };
                 let skill = &bundled::SKILLS[0];
                 match bundled::install(skill, &destination.path, force) {
@@ -1392,6 +1419,18 @@ impl App {
             _ => {}
         }
         self.bundled = Some(state);
+    }
+
+    fn bundled_selection(destinations: &[bundled::Destination]) -> usize {
+        destinations
+            .iter()
+            .position(|destination| destination.status == bundled::BundledStatus::Outdated)
+            .or_else(|| {
+                destinations
+                    .iter()
+                    .position(|destination| destination.exists)
+            })
+            .unwrap_or(0)
     }
 
     fn open_install_form(&mut self, kind: Kind) {
@@ -3437,6 +3476,149 @@ mod tests {
         assert_eq!(app.mode, Mode::Normal);
         let (cfg, _) = config::load(&app.config_path).unwrap();
         assert_eq!(cfg.keys.get("quit").map(String::as_str), Some("X"));
+    }
+
+    fn test_destination(root: &Path, status: bundled::BundledStatus) -> bundled::Destination {
+        bundled::Destination {
+            integration: "Test",
+            root: root.to_string_lossy().into_owned(),
+            path: root.to_path_buf(),
+            exists: root.is_dir(),
+            status,
+        }
+    }
+
+    #[test]
+    fn bundled_selection_prefers_outdated_then_existing() {
+        use crate::bundled::BundledStatus;
+        let dir = tempfile::tempdir().unwrap();
+        let missing = test_destination(&dir.path().join("missing"), BundledStatus::Missing);
+        let existing = test_destination(dir.path(), BundledStatus::Current);
+        let outdated = test_destination(&dir.path().join("outdated"), BundledStatus::Outdated);
+        assert_eq!(
+            App::bundled_selection(&[missing.clone(), existing.clone()]),
+            1
+        );
+        assert_eq!(
+            App::bundled_selection(&[missing.clone(), existing, outdated]),
+            2
+        );
+        assert_eq!(App::bundled_selection(&[missing]), 0);
+        assert_eq!(App::bundled_selection(&[]), 0);
+    }
+
+    #[test]
+    fn bundled_enter_installs_updates_and_refuses_current() {
+        use crate::bundled::{BundledStatus, SKILLS};
+        let dir = tempfile::tempdir().unwrap();
+        let skill = &SKILLS[0];
+
+        let missing_root = dir.path().join("missing-skills");
+        let mut app = app_with_sources(dir.path());
+        app.mode = Mode::Bundled;
+        app.bundled = Some(BundledState {
+            destinations: vec![test_destination(&missing_root, BundledStatus::Missing)],
+            selected: 0,
+            error: None,
+        });
+        app.on_key(key(KeyCode::Enter));
+        assert!(app.bundled.is_none());
+        assert_eq!(app.mode, Mode::Normal);
+        assert_eq!(
+            fs::read_to_string(missing_root.join(skill.name).join("SKILL.md")).unwrap(),
+            skill.content
+        );
+
+        let outdated_root = dir.path().join("outdated-skills");
+        let installed = outdated_root.join(skill.name).join("SKILL.md");
+        fs::create_dir_all(installed.parent().unwrap()).unwrap();
+        fs::write(&installed, "old").unwrap();
+        let mut app = app_with_sources(dir.path());
+        app.mode = Mode::Bundled;
+        app.bundled = Some(BundledState {
+            destinations: vec![test_destination(&outdated_root, BundledStatus::Outdated)],
+            selected: 0,
+            error: None,
+        });
+        app.on_key(key(KeyCode::Enter));
+        assert!(app.bundled.is_none());
+        assert_eq!(fs::read_to_string(&installed).unwrap(), skill.content);
+
+        let current_root = dir.path().join("current-skills");
+        let current_path = current_root.join(skill.name).join("SKILL.md");
+        fs::create_dir_all(current_path.parent().unwrap()).unwrap();
+        fs::write(&current_path, skill.content).unwrap();
+        let mut app = app_with_sources(dir.path());
+        app.mode = Mode::Bundled;
+        app.bundled = Some(BundledState {
+            destinations: vec![test_destination(&current_root, BundledStatus::Current)],
+            selected: 0,
+            error: None,
+        });
+        app.on_key(key(KeyCode::Enter));
+        assert_eq!(app.mode, Mode::Bundled);
+        let state = app.bundled.as_ref().unwrap();
+        assert!(
+            state
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("press f"))
+        );
+        fs::write(&current_path, "changed").unwrap();
+        app.on_key(key(KeyCode::Char('f')));
+        assert!(app.bundled.is_none());
+        assert_eq!(fs::read_to_string(&current_path).unwrap(), skill.content);
+    }
+
+    #[test]
+    fn sources_tab_hides_missing_labeled_sources_by_default() {
+        let dir = tempfile::tempdir().unwrap();
+        let existing = dir.path().join("existing");
+        fs::create_dir_all(&existing).unwrap();
+        let missing_labeled = dir.path().join("missing-labeled");
+        let missing_custom = dir.path().join("missing-custom");
+        let mut labeled_missing =
+            Source::new(Kind::Skill, missing_labeled.to_string_lossy().into_owned());
+        labeled_missing.label = Some("Claude Code".into());
+        let mut labeled_existing =
+            Source::new(Kind::Skill, existing.to_string_lossy().into_owned());
+        labeled_existing.label = Some("OMP".into());
+        let custom_missing =
+            Source::new(Kind::Skill, missing_custom.to_string_lossy().into_owned());
+
+        let cfg = Config {
+            sources: vec![labeled_missing, labeled_existing, custom_missing],
+            ..Config::default()
+        };
+        let configured = cfg.sources.len();
+        let mut app = App::new(
+            cfg,
+            dir.path().join("config.toml"),
+            Vec::new(),
+            String::new(),
+        );
+
+        let missing_labeled_path = missing_labeled.to_string_lossy().into_owned();
+        let missing_custom_path = missing_custom.to_string_lossy().into_owned();
+        let existing_path = existing.to_string_lossy().into_owned();
+        app.on_key(key(KeyCode::Char('6')));
+        let paths: Vec<_> = app.source_rows().into_iter().map(|row| row.path).collect();
+        assert_eq!(paths.len(), 2);
+        assert!(paths.iter().any(|path| path == &existing_path));
+        assert!(paths.iter().any(|path| path == &missing_custom_path));
+        assert!(!paths.iter().any(|path| path == &missing_labeled_path));
+        assert_eq!(app.source_count(), 2);
+        assert_eq!(app.source_total(), 2);
+        assert_eq!(app.cfg.sources.len(), configured);
+
+        app.cfg.behavior.show_missing_sources = true;
+        assert_eq!(app.source_count(), 3);
+        assert_eq!(app.source_total(), 3);
+        assert!(
+            app.source_rows()
+                .iter()
+                .any(|row| row.path == missing_labeled_path)
+        );
     }
 
     #[test]

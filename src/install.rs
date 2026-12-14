@@ -183,6 +183,27 @@ pub fn install_with_progress(
     request: &Request,
     progress: &mut dyn FnMut(Progress),
 ) -> Result<Installed> {
+    let destinations = std::slice::from_ref(&request.dest);
+    let mut installed = install_many_with_progress(request, destinations, progress)?;
+    installed
+        .pop()
+        .ok_or_else(|| anyhow::anyhow!("install produced no result"))
+}
+
+/// Install an asset into multiple destination roots, cloning and resolving the
+/// source once and copying the resolved asset into each destination.
+pub fn install_many(request: &Request, destinations: &[PathBuf]) -> Result<Vec<Installed>> {
+    install_many_with_progress(request, destinations, &mut |_| {})
+}
+
+pub fn install_many_with_progress(
+    request: &Request,
+    destinations: &[PathBuf],
+    progress: &mut dyn FnMut(Progress),
+) -> Result<Vec<Installed>> {
+    if destinations.is_empty() {
+        bail!("at least one destination is required");
+    }
     let parsed = parse_url(&request.url)?;
     let reference = request
         .reference
@@ -272,58 +293,79 @@ pub fn install_with_progress(
         bail!("name `{name}` is longer than 64 characters; pass --name");
     }
 
-    let destination = if is_skill {
-        request.dest.join(&name)
-    } else {
-        request.dest.join(format!("{name}.md"))
-    };
-    if let Some(parent) = destination.parent() {
-        fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
-    }
-    if destination.exists() {
-        if !request.force {
+    let targets: Vec<PathBuf> = destinations
+        .iter()
+        .map(|root| {
+            if is_skill {
+                root.join(&name)
+            } else {
+                root.join(format!("{name}.md"))
+            }
+        })
+        .collect();
+    for destination in &targets {
+        if let Some(parent) = destination.parent() {
+            fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+        }
+        if destination.exists() && !request.force {
             bail!(
                 "{} already exists; pass --force to replace it (the old copy is moved to trash)",
                 destination.display()
             );
         }
-        let trash = request.trash_dir.clone().unwrap_or_else(config::data_dir);
-        asset::trash_path(&destination, &trash).map_err(anyhow::Error::msg)?;
+    }
+    if !is_skill
+        && fs::symlink_metadata(&source).is_ok_and(|metadata| metadata.file_type().is_symlink())
+    {
+        bail!("`{}` is a symbolic link", source.display());
     }
 
-    progress(Progress {
-        phase: Phase::Copy,
-        percent: None,
-        detail: format!("copying to {}", destination.display()),
-    });
-    let files = if is_skill {
-        asset::copy_tree(&source, &destination).map_err(anyhow::Error::msg)?
-    } else {
-        if fs::symlink_metadata(&source).is_ok_and(|metadata| metadata.file_type().is_symlink()) {
-            bail!("`{}` is a symbolic link", source.display());
+    let trash = request.trash_dir.clone().unwrap_or_else(config::data_dir);
+    let mut installed = Vec::with_capacity(targets.len());
+    for destination in targets {
+        if destination.exists() {
+            asset::trash_path(&destination, &trash)
+                .map_err(anyhow::Error::msg)
+                .with_context(|| {
+                    format!("replacing existing destination {}", destination.display())
+                })?;
         }
-        fs::copy(&source, &destination).with_context(|| format!("copying {}", source.display()))?;
-        1
-    };
+        progress(Progress {
+            phase: Phase::Copy,
+            percent: None,
+            detail: format!("copying to {}", destination.display()),
+        });
+        let files = if is_skill {
+            asset::copy_tree(&source, &destination)
+                .map_err(anyhow::Error::msg)
+                .with_context(|| format!("copying to {}", destination.display()))?
+        } else {
+            fs::copy(&source, &destination)
+                .with_context(|| format!("copying to {}", destination.display()))?;
+            1
+        };
 
-    if is_skill && !destination.join("SKILL.md").is_file() {
-        bail!(
-            "copied skill is missing SKILL.md at {}",
-            destination.display()
-        );
+        if is_skill && !destination.join("SKILL.md").is_file() {
+            bail!(
+                "copied skill is missing SKILL.md at {}",
+                destination.display()
+            );
+        }
+        installed.push(Installed {
+            path: destination,
+            kind: request.kind,
+            name: name.clone(),
+            files,
+        });
     }
 
+    let total_files: usize = installed.iter().map(|entry| entry.files).sum();
     progress(Progress {
         phase: Phase::Done,
         percent: Some(100),
-        detail: format!("installed {} file(s)", files),
+        detail: format!("installed {} file(s)", total_files),
     });
-    Ok(Installed {
-        path: destination,
-        kind: request.kind,
-        name,
-        files,
-    })
+    Ok(installed)
 }
 
 fn requested_or(requested: &Option<String>, fallback: String) -> String {
@@ -1043,5 +1085,102 @@ mod tests {
         assert!(validate_ref("--help").is_err());
         assert!(validate_ref("main branch").is_err());
         assert!(validate_ref("main").is_ok());
+    }
+
+    #[test]
+    fn installs_to_multiple_destinations_once() {
+        let repo = repo_with(&[
+            ("skills/deploy/SKILL.md", "---\nname: deploy\n---\n"),
+            ("skills/deploy/scripts/run.sh", "#!/bin/sh\necho hi\n"),
+        ]);
+        let first = tempfile::tempdir().unwrap();
+        let second = tempfile::tempdir().unwrap();
+        let ignored = tempfile::tempdir().unwrap();
+        let mut request = request(
+            &format!("file://{}/", repo.path().display()),
+            Kind::Skill,
+            &ignored.path().join("ignored"),
+        );
+        request.subdir = Some("skills/deploy".into());
+        let destinations = vec![first.path().to_path_buf(), second.path().to_path_buf()];
+        let mut phases = Vec::new();
+        let installed = install_many_with_progress(&request, &destinations, &mut |progress| {
+            phases.push(progress)
+        })
+        .unwrap();
+        assert_eq!(installed.len(), 2);
+        for (installed, root) in installed.iter().zip([first.path(), second.path()]) {
+            assert_eq!(installed.name, "deploy");
+            assert_eq!(installed.files, 2);
+            assert_eq!(installed.path, root.join("deploy"));
+            assert!(installed.path.join("SKILL.md").is_file());
+            assert!(installed.path.join("scripts/run.sh").is_file());
+        }
+        assert!(!ignored.path().join("ignored").exists());
+        let copies = phases
+            .iter()
+            .filter(|progress| {
+                progress.phase == Phase::Copy && progress.detail.starts_with("copying to ")
+            })
+            .count();
+        assert_eq!(copies, 2, "{phases:?}");
+        assert_eq!(
+            phases
+                .iter()
+                .filter(|progress| progress.phase == Phase::Done)
+                .count(),
+            1,
+            "{phases:?}"
+        );
+        assert!(
+            phases
+                .iter()
+                .any(|progress| progress.phase == Phase::Resolve)
+        );
+        assert!(phases.iter().any(|progress| progress.phase == Phase::Clone));
+    }
+
+    #[test]
+    fn multiple_destinations_validate_and_force_conflicts() {
+        let repo = repo_with(&[("skills/demo/SKILL.md", "---\nname: demo\n---\nNEW\n")]);
+        let first = tempfile::tempdir().unwrap();
+        let second = tempfile::tempdir().unwrap();
+        let existing = second.path().join("demo");
+        fs::create_dir_all(&existing).unwrap();
+        fs::write(existing.join("SKILL.md"), "OLD").unwrap();
+
+        let mut request = request(
+            &format!("file://{}/", repo.path().display()),
+            Kind::Skill,
+            first.path(),
+        );
+        request.subdir = Some("skills/demo".into());
+        let destinations = vec![first.path().to_path_buf(), second.path().to_path_buf()];
+        assert!(install_many(&request, &[]).is_err());
+
+        let error = install_many(&request, &destinations)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("already exists"), "{error}");
+        assert!(error.contains(&existing.display().to_string()), "{error}");
+        assert!(!first.path().join("demo").exists());
+
+        let trash = tempfile::tempdir().unwrap();
+        request.force = true;
+        request.trash_dir = Some(trash.path().to_path_buf());
+        let installed = install_many(&request, &destinations).unwrap();
+        assert_eq!(installed.len(), 2);
+        for item in &installed {
+            assert_eq!(
+                fs::read_to_string(item.path.join("SKILL.md")).unwrap(),
+                "---\nname: demo\n---\nNEW\n"
+            );
+        }
+        assert!(
+            WalkDir::new(trash.path())
+                .into_iter()
+                .filter_map(Result::ok)
+                .any(|entry| entry.file_name() == "demo")
+        );
     }
 }

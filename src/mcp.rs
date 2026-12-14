@@ -20,12 +20,16 @@ use walkdir::WalkDir;
 
 use crate::ai;
 use crate::asset::{self, Asset, Kind};
+use crate::bundled;
 use crate::config::{self, Config, Source};
 use crate::history;
 use crate::install;
+use crate::integrations;
 use crate::lint;
 use crate::runs;
 use crate::search::{self, SortMode};
+use crate::suggest;
+use crate::sync;
 use crate::transfer;
 
 const LATEST_PROTOCOL: &str = "2025-11-25";
@@ -211,12 +215,13 @@ impl Server {
                 "version": env!("CARGO_PKG_VERSION")
             },
             "instructions": format!(
-                "Arsenal manages Markdown skills, agents, commands, rules, and snippets in configured source roots. \
+                 "Arsenal manages Markdown skills, agents, commands, rules, and snippets in configured source roots. \
                  Use list_assets to discover assets and read_asset to inspect one. Use create_asset, write_asset, \
                  install_asset, and delete_asset to change them. lint_asset validates an asset; list_versions, \
                  diff_version, and restore_version operate on snapshots; export_asset and import_asset move bundles; \
-                 test_asset and list_test_runs record model telemetry. Writes are restricted to configured sources; \
-                 deletes move assets to the trash unless purge is true. Configuration: {}",
+                 suggest_skills ranks assets for a prompt; list_duplicates finds identical assets and sync_asset copies \
+                 one into other configured roots; test_asset and list_test_runs record model telemetry. Writes are \
+                 restricted to configured sources; deletes move assets to the trash unless purge is true. Configuration: {}",
                 self.config_path.display()
             )
         })
@@ -250,6 +255,9 @@ impl Server {
             "import_asset" => self.import_asset(&arguments),
             "test_asset" => self.test_asset(&arguments),
             "list_test_runs" => self.list_test_runs(&arguments),
+            "suggest_skills" => self.suggest_skills(&arguments),
+            "list_duplicates" => self.list_duplicates(&arguments),
+            "sync_asset" => self.sync_asset(&arguments),
             "list_sources" => self.list_sources(),
             "server_health" => Ok(health_value(&self.cfg, &self.config_path).0),
             _ => return Err(RpcError::invalid_params(format!("Unknown tool: {name}"))),
@@ -323,7 +331,7 @@ impl Server {
         let name = required_str(args, "name")?;
         asset::validate_name(&name).map_err(ToolError::invalid)?;
         let description = optional_str(args, "description")?.unwrap_or_default();
-        let source = self.choose_source(kind, optional_str(args, "dest")?)?;
+        let source = self.choose_source_arg(kind, args)?;
         let path = asset::asset_path(&source, kind, &name);
         let _lock = lock_asset(&path)?;
         let existed = path.exists();
@@ -455,23 +463,7 @@ impl Server {
             ));
         }
         let kind = optional_kind(args)?.unwrap_or(Kind::Skill);
-        let source = match optional_str(args, "dest")? {
-            Some(dest) => Some(self.choose_source(kind, Some(dest))?),
-            None => None,
-        };
-        let dest = match source {
-            Some(source) => source.resolved(),
-            None => self
-                .cfg
-                .install_source(kind)
-                .map(Source::resolved)
-                .ok_or_else(|| {
-                    format!(
-                        "no configured {} source; add one with `arsenal sources add` or pass dest",
-                        kind.plural()
-                    )
-                })?,
-        };
+        let dest = self.choose_source_arg(kind, args)?.resolved();
         let request = install::Request {
             url,
             kind,
@@ -591,7 +583,7 @@ impl Server {
         let _lock = lock_named("import")?;
         let path = required_str(args, "path")?;
         let kind = optional_kind(args)?.unwrap_or(Kind::Skill);
-        let source = self.choose_source(kind, optional_str(args, "dest")?)?;
+        let source = self.choose_source_arg(kind, args)?;
         let conflict = transfer::Conflict::parse(
             &optional_str(args, "on_conflict")?.unwrap_or_else(|| "skip".into()),
         )
@@ -717,6 +709,124 @@ impl Server {
         }))
     }
 
+    fn suggest_skills(&self, args: &Value) -> ToolResult {
+        let prompt = required_str(args, "prompt")?;
+        let kind = optional_kind(args)?;
+        let limit = optional_usize(args, "limit")?.unwrap_or(5).clamp(1, 50);
+        let assets = self.scan();
+        let ranked = suggest::rank(&assets, &prompt, kind, 50);
+        let total = ranked.len();
+        let results: Vec<Value> = ranked
+            .into_iter()
+            .take(limit)
+            .map(|suggestion| {
+                json!({
+                    "asset": asset_summary(&assets[suggestion.index]),
+                    "score": suggestion.score,
+                    "matched": suggestion.matched
+                })
+            })
+            .collect();
+        Ok(json!({
+            "results": results,
+            "total": total
+        }))
+    }
+
+    fn list_duplicates(&self, args: &Value) -> ToolResult {
+        let kind = optional_kind(args)?;
+        let assets = self.scan();
+        let groups = sync::find_duplicates(&assets, kind).map_err(|error| format!("{error:#}"))?;
+        let count = groups.len();
+        let groups =
+            serde_json::to_value(groups).map_err(|error| ToolError::Failed(error.to_string()))?;
+        Ok(json!({
+            "groups": groups,
+            "count": count
+        }))
+    }
+
+    fn sync_asset(&self, args: &Value) -> ToolResult {
+        let assets = self.scan();
+        let asset = resolve_asset(&assets, args)?;
+        let targets = self.sync_targets(asset.kind, args)?;
+        if targets.is_empty() {
+            return Err(ToolError::invalid(
+                "provide at least one `integrations` id or `dest` root",
+            ));
+        }
+        let conflict = transfer::Conflict::parse(
+            &optional_str(args, "conflict")?.unwrap_or_else(|| "skip".into()),
+        )
+        .ok_or_else(|| ToolError::invalid("conflict must be skip, overwrite, or rename"))?;
+        let dry_run = optional_bool(args, "dry_run")?.unwrap_or(false);
+        let report = sync::sync_asset(
+            asset,
+            &targets,
+            conflict,
+            dry_run,
+            &self.cfg.lint,
+            &self.cfg.history,
+            &data_root("history"),
+            &config::data_dir(),
+        )
+        .map_err(|error| format!("{error:#}"))?;
+        serde_json::to_value(report).map_err(|error| ToolError::Failed(error.to_string()))
+    }
+
+    fn sync_targets(
+        &self,
+        kind: Kind,
+        args: &Value,
+    ) -> std::result::Result<Vec<Source>, ToolError> {
+        let mut targets: Vec<Source> = Vec::new();
+        let mut push = |source: Source| {
+            let resolved = canonical(&source.resolved());
+            if !targets
+                .iter()
+                .any(|existing| canonical(&existing.resolved()) == resolved)
+            {
+                targets.push(source);
+            }
+        };
+        match args.get("integrations") {
+            None | Some(Value::Null) => {}
+            Some(Value::Array(values)) => {
+                for value in values {
+                    let id = value.as_str().ok_or_else(|| {
+                        ToolError::invalid("`integrations` must be an array of integration ids")
+                    })?;
+                    push(self.integration_source(kind, id)?);
+                }
+            }
+            Some(_) => {
+                return Err(ToolError::invalid(
+                    "`integrations` must be an array of integration ids",
+                ));
+            }
+        }
+        match args.get("dest") {
+            None | Some(Value::Null) => {}
+            Some(Value::String(dest)) => {
+                push(self.choose_source(kind, Some(dest.clone()))?);
+            }
+            Some(Value::Array(values)) => {
+                for value in values {
+                    let dest = value.as_str().ok_or_else(|| {
+                        ToolError::invalid("`dest` must be a string or an array of strings")
+                    })?;
+                    push(self.choose_source(kind, Some(dest.to_string()))?);
+                }
+            }
+            Some(_) => {
+                return Err(ToolError::invalid(
+                    "`dest` must be a string or an array of strings",
+                ));
+            }
+        }
+        Ok(targets)
+    }
+
     fn list_sources(&self) -> ToolResult {
         let sources: Vec<Value> = self
             .cfg
@@ -811,6 +921,49 @@ impl Server {
         let _ = fs::create_dir_all(&exports);
         roots.push(canonical(&exports));
         roots
+    }
+
+    fn choose_source_arg(
+        &self,
+        kind: Kind,
+        args: &Value,
+    ) -> std::result::Result<Source, ToolError> {
+        let dest = optional_str(args, "dest")?;
+        let integration = optional_str(args, "integration")?;
+        if dest.is_some() && integration.is_some() {
+            return Err(ToolError::invalid(
+                "pass either `dest` or `integration`, not both",
+            ));
+        }
+        if let Some(id) = integration {
+            return self.integration_source(kind, &id);
+        }
+        self.choose_source(kind, dest)
+    }
+
+    fn integration_source(&self, kind: Kind, id: &str) -> std::result::Result<Source, ToolError> {
+        let integration = integrations::find(id).ok_or_else(|| {
+            ToolError::invalid(format!(
+                "unknown integration `{id}` ({})",
+                integrations::ids()
+            ))
+        })?;
+        let directory = integration.dir_for(kind).ok_or_else(|| {
+            ToolError::invalid(format!(
+                "integration {} does not support {}s ({})",
+                integration.name,
+                kind.plural(),
+                integrations::ids()
+            ))
+        })?;
+        let base = integration.user_bases.first().ok_or_else(|| {
+            ToolError::invalid(format!(
+                "integration {} has no user-level {} root; pass dest instead",
+                integration.name,
+                kind.plural()
+            ))
+        })?;
+        self.choose_source(kind, Some(format!("{base}/{directory}")))
     }
 
     fn choose_source(
@@ -1067,6 +1220,29 @@ fn health_value(cfg: &Config, config_path: &Path) -> (Value, bool) {
         })
         .collect();
 
+    let destinations = bundled::skill_destinations();
+    let bundled_skills: Vec<Value> = bundled::SKILLS
+        .iter()
+        .map(|skill| {
+            let installations: Vec<Value> = destinations
+                .iter()
+                .map(|destination| {
+                    let status = bundled::destination_status(&destination.path, skill);
+                    json!({
+                        "integration": destination.integration,
+                        "root": destination.root,
+                        "path": destination.path.display().to_string(),
+                        "status": status.as_str()
+                    })
+                })
+                .collect();
+            json!({
+                "name": skill.name,
+                "installations": installations
+            })
+        })
+        .collect();
+
     let value = json!({
         "status": status,
         "healthy": healthy,
@@ -1084,6 +1260,7 @@ fn health_value(cfg: &Config, config_path: &Path) -> (Value, bool) {
             "rule": counts.get("rule").copied().unwrap_or(0),
             "snippet": counts.get("snippet").copied().unwrap_or(0)
         },
+        "bundled_skills": bundled_skills,
         "warnings": report.warnings
     });
     (value, healthy)
@@ -1157,6 +1334,13 @@ fn tools() -> Vec<Value> {
         "type": "string",
         "enum": ["skill", "agent", "command", "rule", "snippet"]
     });
+    let integration = json!({
+        "type": "string",
+        "description": format!(
+            "Integration id ({}); resolves its user-level root for the asset kind. Mutually exclusive with dest",
+            integrations::ids()
+        )
+    });
     let asset_ref = json!({
         "path": {
             "type": "string",
@@ -1212,7 +1396,7 @@ fn tools() -> Vec<Value> {
         json!({
             "name": "create_asset",
             "title": "Create asset",
-            "description": "Create a new asset in a configured source root. Without content, writes Arsenal's scaffolding template.",
+            "description": "Create a new asset in a configured source root. Select the root with dest or integration (mutually exclusive). Without content, writes Arsenal's scaffolding template.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1227,6 +1411,7 @@ fn tools() -> Vec<Value> {
                         "type": "string",
                         "description": "Configured source root; defaults to the OMP root or the first source for the kind"
                     },
+                    "integration": integration,
                     "overwrite": {
                         "type": "boolean",
                         "default": false
@@ -1287,7 +1472,7 @@ fn tools() -> Vec<Value> {
         json!({
             "name": "install_asset",
             "title": "Install asset",
-            "description": "Clone an HTTP(S)/SSH/git asset into a configured source root. MCP rejects file:// repositories.",
+            "description": "Clone an HTTP(S)/SSH/git asset into a configured source root. Select the root with dest or integration (mutually exclusive). MCP rejects file:// repositories.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1300,6 +1485,7 @@ fn tools() -> Vec<Value> {
                         "type": "string",
                         "description": "Configured source root; defaults to the OMP root or the first source for the kind"
                     },
+                    "integration": integration,
                     "name": { "type": "string" },
                     "ref": {
                         "type": "string",
@@ -1399,13 +1585,14 @@ fn tools() -> Vec<Value> {
         json!({
             "name": "import_asset",
             "title": "Import asset",
-            "description": "Import skills or flat assets from a directory, Markdown file, or zip in a configured source or the Arsenal exports directory.",
+            "description": "Import skills or flat assets from a directory, Markdown file, or zip in a configured source or the Arsenal exports directory. Select the target root with dest or integration (mutually exclusive).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "path": { "type": "string", "description": "Source directory, Markdown file, or zip" },
                     "kind": kind,
                     "dest": { "type": "string", "description": "Configured source root; defaults to the first source for the kind" },
+                    "integration": integration,
                     "on_conflict": { "type": "string", "enum": ["skip", "overwrite", "rename"], "default": "skip" },
                     "dry_run": { "type": "boolean", "default": false },
                     "allow_invalid": { "type": "boolean", "default": false }
@@ -1452,6 +1639,89 @@ fn tools() -> Vec<Value> {
             "annotations": { "readOnlyHint": true }
         }),
         json!({
+            "name": "suggest_skills",
+            "title": "Suggest skills",
+            "description": "Rank assets by relevance to a prompt using the same matching rules as the CLI suggest command.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "prompt": {
+                        "type": "string",
+                        "description": "Task or prompt text to match against asset names, tags, and descriptions"
+                    },
+                    "kind": kind,
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 50,
+                        "default": 5
+                    }
+                },
+                "required": ["prompt"],
+                "additionalProperties": false
+            },
+            "annotations": { "readOnlyHint": true }
+        }),
+        json!({
+            "name": "list_duplicates",
+            "title": "List duplicates",
+            "description": "Find groups of assets with identical contents within the same kind across configured sources.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "kind": kind
+                },
+                "additionalProperties": false
+            },
+            "annotations": { "readOnlyHint": true }
+        }),
+        json!({
+            "name": "sync_asset",
+            "title": "Sync asset",
+            "description": "Copy one asset into configured source roots selected by integration ids and/or dest roots. Targets must be configured sources for the asset kind.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "Asset file path, or a skill directory"
+                    },
+                    "kind": kind,
+                    "name": {
+                        "type": "string",
+                        "description": "Asset name from frontmatter or file stem"
+                    },
+                    "integrations": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": format!(
+                            "Integration ids whose user-level roots receive the asset ({})",
+                            integrations::ids()
+                        )
+                    },
+                    "dest": {
+                        "anyOf": [
+                            { "type": "string" },
+                            { "type": "array", "items": { "type": "string" } }
+                        ],
+                        "description": "Configured source root(s) that receive the asset"
+                    },
+                    "conflict": {
+                        "type": "string",
+                        "enum": ["skip", "overwrite", "rename"],
+                        "default": "skip"
+                    },
+                    "dry_run": {
+                        "type": "boolean",
+                        "default": false
+                    }
+                },
+                "anyOf": [{ "required": ["path"] }, { "required": ["name"] }],
+                "additionalProperties": false
+            },
+            "annotations": { "destructiveHint": true, "idempotentHint": false }
+        }),
+        json!({
             "name": "list_sources",
             "title": "List sources",
             "description": "List the configured source roots, their kinds, and whether they exist.",
@@ -1464,7 +1734,7 @@ fn tools() -> Vec<Value> {
         json!({
             "name": "server_health",
             "title": "Server health",
-            "description": "Report server health: version, protocol, config path, source existence, per-source and per-kind asset counts, and scan warnings.",
+            "description": "Report server health: version, protocol, config path, source existence, per-source and per-kind asset counts, bundled skill installation status, and scan warnings.",
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": false

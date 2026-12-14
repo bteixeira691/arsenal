@@ -15,11 +15,24 @@ struct Mcp {
 
 impl Mcp {
     fn start(config: &Path, skills: &Path) -> Self {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_arsenal"))
-            .arg("--config")
-            .arg(config)
-            .arg("--root")
-            .arg(format!("skill={}", skills.display()))
+        Self::start_with(config, &[("skill", skills)], None)
+    }
+
+    fn start_with(config: &Path, roots: &[(&str, &Path)], home: Option<&Path>) -> Self {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_arsenal"));
+        command.arg("--config").arg(config);
+        for (kind, path) in roots {
+            command
+                .arg("--root")
+                .arg(format!("{kind}={}", path.display()));
+        }
+        if let Some(home) = home {
+            command
+                .env("HOME", home)
+                .env("XDG_CONFIG_HOME", home.join(".config"))
+                .env("XDG_DATA_HOME", home.join(".local/share"));
+        }
+        let mut child = command
             .arg("mcp")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -76,6 +89,19 @@ impl Mcp {
             .expect("tool payload")
     }
 
+    fn tool_error(&mut self, id: u64, name: &str, arguments: Value) -> String {
+        let response = self.request(
+            id,
+            "tools/call",
+            json!({ "name": name, "arguments": arguments }),
+        );
+        assert_eq!(response["result"]["isError"], true, "{response}");
+        response["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    }
+
     fn close(self) -> std::process::Output {
         drop(self.stdin);
         self.child.wait_with_output().expect("wait for server")
@@ -105,7 +131,7 @@ fn mcp_stdio_round_trip() {
     assert_eq!(mcp.request(2, "ping", json!({}))["result"], json!({}));
 
     let tools = mcp.request(3, "tools/list", json!({}));
-    assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 16);
+    assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 19);
 
     let created = mcp.tool(
         4,
@@ -207,4 +233,384 @@ fn mcp_stdio_round_trip() {
 
     let output = mcp.close();
     assert!(output.status.success(), "{output:?}");
+}
+
+fn skill_document(name: &str, description: &str) -> String {
+    format!(
+        "---\nname: {name}\ndescription: {description}\n---\n\n# {name}\n\nThis body is long enough to avoid the short-body lint warning in the lint engine.\n"
+    )
+}
+
+#[test]
+fn suggest_skills_ranks_matches() {
+    let directory = tempfile::tempdir().unwrap();
+    let skills = directory.path().join("skills");
+    fs::create_dir_all(&skills).unwrap();
+    let mut mcp = Mcp::start(&directory.path().join("config.toml"), &skills);
+
+    mcp.tool(
+        1,
+        "create_asset",
+        json!({
+            "kind": "skill",
+            "name": "deploy-service",
+            "description": "Deploy services safely with zero downtime",
+            "content": skill_document("deploy-service", "Deploy services safely with zero downtime")
+        }),
+    );
+    mcp.tool(
+        2,
+        "create_asset",
+        json!({
+            "kind": "skill",
+            "name": "deploy-release",
+            "description": "Deploy release artifacts",
+            "content": skill_document("deploy-release", "Deploy release artifacts")
+        }),
+    );
+    mcp.tool(
+        3,
+        "create_asset",
+        json!({
+            "kind": "skill",
+            "name": "write-docs",
+            "description": "Write documentation",
+            "content": skill_document("write-docs", "Write documentation")
+        }),
+    );
+
+    let results = mcp.tool(
+        4,
+        "suggest_skills",
+        json!({ "prompt": "deploy service safely" }),
+    );
+    assert!(results["total"].as_u64().unwrap() >= 1);
+    let first = &results["results"][0];
+    assert_eq!(first["asset"]["name"], json!("deploy-service"));
+    assert!(first["score"].as_i64().unwrap() > 0);
+    let matched = first["matched"].as_array().unwrap();
+    assert!(
+        matched
+            .iter()
+            .any(|reason| reason.as_str().unwrap().starts_with("name:")),
+        "{matched:?}"
+    );
+
+    let limited = mcp.tool(
+        5,
+        "suggest_skills",
+        json!({ "prompt": "deploy service", "limit": 1 }),
+    );
+    assert_eq!(limited["results"].as_array().unwrap().len(), 1);
+    assert_eq!(limited["total"].as_u64().unwrap(), 2);
+
+    let filtered = mcp.tool(
+        6,
+        "suggest_skills",
+        json!({ "prompt": "deploy service", "kind": "command" }),
+    );
+    assert_eq!(filtered["total"], json!(0));
+    assert_eq!(filtered["results"].as_array().unwrap().len(), 0);
+    assert!(mcp.close().status.success());
+}
+
+#[test]
+fn integration_selector_resolves_and_rejects_invalid_targets() {
+    let directory = tempfile::tempdir().unwrap();
+    let home = directory.path().join("home");
+    let omp_skills = home.join(".omp/agent/skills");
+    let claude_skills = home.join(".claude/skills");
+    fs::create_dir_all(&omp_skills).unwrap();
+    fs::create_dir_all(&claude_skills).unwrap();
+    let mut mcp = Mcp::start_with(
+        &directory.path().join("config.toml"),
+        &[("skill", &omp_skills), ("skill", &claude_skills)],
+        Some(&home),
+    );
+
+    let created = mcp.tool(
+        1,
+        "create_asset",
+        json!({
+            "kind": "skill",
+            "name": "integration-skill",
+            "description": "Created via integration selector",
+            "content": skill_document("integration-skill", "Created via integration selector"),
+            "integration": "omp"
+        }),
+    );
+    let path = created["path"].as_str().unwrap();
+    assert!(Path::new(path).is_file());
+    assert_eq!(
+        Path::new(path).parent().unwrap(),
+        omp_skills.join("integration-skill")
+    );
+
+    let before = mcp.tool(
+        2,
+        "list_assets",
+        json!({ "kind": "skill", "query": "integration-skill" }),
+    );
+    assert_eq!(before["total"], json!(1));
+
+    let synced = mcp.tool(
+        3,
+        "sync_asset",
+        json!({
+            "name": "integration-skill",
+            "kind": "skill",
+            "integrations": ["claude"],
+            "dry_run": true
+        }),
+    );
+    assert_eq!(synced["dry_run"], json!(true));
+    assert_eq!(synced["planned"], json!(1));
+    assert_eq!(synced["items"][0]["action"], json!("dry-run"));
+    assert!(
+        synced["items"][0]["target"]["root"]
+            .as_str()
+            .unwrap()
+            .contains(".claude")
+    );
+
+    let both = mcp.tool_error(
+        4,
+        "create_asset",
+        json!({
+            "kind": "skill",
+            "name": "conflict",
+            "dest": omp_skills.display().to_string(),
+            "integration": "omp"
+        }),
+    );
+    assert!(both.contains("either"), "{both}");
+
+    let unknown = mcp.tool_error(
+        5,
+        "create_asset",
+        json!({ "kind": "skill", "name": "x", "integration": "nope" }),
+    );
+    assert!(unknown.contains("unknown integration"), "{unknown}");
+    assert!(unknown.contains("omp"), "{unknown}");
+
+    let unsupported = mcp.tool_error(
+        6,
+        "create_asset",
+        json!({ "kind": "rule", "name": "x", "integration": "pi" }),
+    );
+    assert!(unsupported.contains("does not support"), "{unsupported}");
+
+    let no_user_root = mcp.tool_error(
+        7,
+        "import_asset",
+        json!({ "path": "/tmp/unused", "kind": "skill", "integration": "github" }),
+    );
+    assert!(no_user_root.contains("no user-level"), "{no_user_root}");
+
+    let unconfigured = mcp.tool_error(
+        8,
+        "create_asset",
+        json!({ "kind": "agent", "name": "x", "integration": "omp" }),
+    );
+    assert!(unconfigured.contains("not a configured"), "{unconfigured}");
+
+    let import_both = mcp.tool_error(
+        9,
+        "import_asset",
+        json!({
+            "path": "/tmp/unused",
+            "kind": "skill",
+            "dest": omp_skills.display().to_string(),
+            "integration": "omp"
+        }),
+    );
+    assert!(import_both.contains("either"), "{import_both}");
+
+    let install_both = mcp.tool_error(
+        10,
+        "install_asset",
+        json!({
+            "url": "https://github.com/owner/repo",
+            "kind": "skill",
+            "dest": omp_skills.display().to_string(),
+            "integration": "omp"
+        }),
+    );
+    assert!(install_both.contains("either"), "{install_both}");
+
+    assert!(mcp.close().status.success());
+}
+
+#[test]
+fn list_duplicates_reports_identical_assets() {
+    let directory = tempfile::tempdir().unwrap();
+    let first = directory.path().join("skills-a");
+    let second = directory.path().join("skills-b");
+    fs::create_dir_all(&first).unwrap();
+    fs::create_dir_all(&second).unwrap();
+    let content = skill_document("duplicate-skill", "Identical content");
+    fs::write(first.join("duplicate-skill.md"), &content).unwrap();
+    fs::write(second.join("duplicate-skill.md"), &content).unwrap();
+    let mut mcp = Mcp::start_with(
+        &directory.path().join("config.toml"),
+        &[("skill", &first), ("skill", &second)],
+        None,
+    );
+
+    let duplicates = mcp.tool(1, "list_duplicates", json!({ "kind": "skill" }));
+    assert_eq!(duplicates["count"], json!(1));
+    let groups = duplicates["groups"].as_array().unwrap();
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0]["kind"], json!("skill"));
+    assert_eq!(groups[0]["assets"].as_array().unwrap().len(), 2);
+    assert!(!groups[0]["hash"].as_str().unwrap().is_empty());
+
+    let none = mcp.tool(2, "list_duplicates", json!({ "kind": "agent" }));
+    assert_eq!(none["count"], json!(0));
+    assert_eq!(none["groups"].as_array().unwrap().len(), 0);
+    assert!(mcp.close().status.success());
+}
+
+#[test]
+fn sync_asset_dry_run_and_real_copy() {
+    let directory = tempfile::tempdir().unwrap();
+    let home = directory.path().join("home");
+    let source = directory.path().join("skills-source");
+    let target = directory.path().join("skills-target");
+    let outside = directory.path().join("outside");
+    fs::create_dir_all(&source).unwrap();
+    fs::create_dir_all(&target).unwrap();
+    fs::create_dir_all(&outside).unwrap();
+    let mut mcp = Mcp::start_with(
+        &directory.path().join("config.toml"),
+        &[("skill", &source), ("skill", &target)],
+        Some(&home),
+    );
+
+    let content = skill_document("sync-me", "Synchronize me");
+    let created = mcp.tool(
+        1,
+        "create_asset",
+        json!({
+            "kind": "skill",
+            "name": "sync-me",
+            "description": "Synchronize me",
+            "content": content,
+            "dest": source.display().to_string()
+        }),
+    );
+    let source_path = created["path"].as_str().unwrap().to_string();
+
+    let dry = mcp.tool(
+        2,
+        "sync_asset",
+        json!({
+            "name": "sync-me",
+            "kind": "skill",
+            "dest": target.display().to_string(),
+            "dry_run": true
+        }),
+    );
+    assert_eq!(dry["kind"], json!("skill"));
+    assert_eq!(dry["dry_run"], json!(true));
+    assert_eq!(dry["planned"], json!(1));
+    assert_eq!(dry["synced"], json!(0));
+    assert_eq!(dry["items"][0]["action"], json!("dry-run"));
+    assert!(!target.join("sync-me/SKILL.md").exists());
+
+    let saved = mcp.tool(
+        3,
+        "sync_asset",
+        json!({
+            "name": "sync-me",
+            "kind": "skill",
+            "dest": [target.display().to_string()],
+            "conflict": "skip"
+        }),
+    );
+    assert_eq!(saved["dry_run"], json!(false));
+    assert_eq!(saved["synced"], json!(1));
+    assert_eq!(saved["failed"], json!(0));
+    assert_eq!(saved["items"][0]["action"], json!("synced"));
+    assert_eq!(
+        fs::read_to_string(target.join("sync-me/SKILL.md")).unwrap(),
+        content
+    );
+
+    let rejected = mcp.tool_error(
+        4,
+        "sync_asset",
+        json!({
+            "path": source_path,
+            "kind": "skill",
+            "dest": outside.display().to_string()
+        }),
+    );
+    assert!(rejected.contains("not a configured"), "{rejected}");
+
+    let unknown = mcp.tool_error(
+        5,
+        "sync_asset",
+        json!({
+            "path": source_path,
+            "kind": "skill",
+            "integrations": ["nope"]
+        }),
+    );
+    assert!(unknown.contains("unknown integration"), "{unknown}");
+
+    let missing_targets = mcp.tool_error(
+        6,
+        "sync_asset",
+        json!({ "path": source_path, "kind": "skill" }),
+    );
+    assert!(
+        missing_targets.contains("at least one"),
+        "{missing_targets}"
+    );
+
+    assert!(mcp.close().status.success());
+}
+
+#[test]
+fn server_health_reports_bundled_skills() {
+    let directory = tempfile::tempdir().unwrap();
+    let home = directory.path().join("home");
+    let skills = home.join(".omp/agent/skills");
+    let installed = skills.join("discovery-skills/SKILL.md");
+    fs::create_dir_all(installed.parent().unwrap()).unwrap();
+    fs::write(&installed, "old bundled skill content").unwrap();
+    let mut mcp = Mcp::start_with(
+        &directory.path().join("config.toml"),
+        &[("skill", &skills)],
+        Some(&home),
+    );
+
+    let health = mcp.tool(1, "server_health", json!({}));
+    assert_eq!(health["status"], json!("ok"));
+    let bundled = health["bundled_skills"].as_array().unwrap();
+    let discovery = bundled
+        .iter()
+        .find(|skill| skill["name"] == json!("discovery-skills"))
+        .expect("bundled skill entry");
+    let installations = discovery["installations"].as_array().unwrap();
+    let omp = installations
+        .iter()
+        .find(|entry| entry["integration"] == json!("OMP"))
+        .expect("OMP installation entry");
+    assert_eq!(omp["root"], json!("~/.omp/agent/skills"));
+    assert_eq!(omp["status"], json!("outdated"));
+    assert!(
+        omp["path"]
+            .as_str()
+            .unwrap()
+            .starts_with(&home.canonicalize().unwrap().display().to_string())
+    );
+    assert!(installations.iter().all(|entry| {
+        matches!(
+            entry["status"].as_str(),
+            Some("missing" | "current" | "outdated")
+        )
+    }));
+    assert!(mcp.close().status.success());
 }

@@ -8,6 +8,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
+use serde::Serialize;
 
 use crate::asset::Kind;
 use crate::config;
@@ -23,6 +24,24 @@ pub const SKILLS: &[BundledSkill] = &[BundledSkill {
     content: include_str!("../skills/discovery-skills/SKILL.md"),
 }];
 
+#[derive(Serialize, Clone, Copy, PartialEq, Eq, Debug)]
+#[serde(rename_all = "lowercase")]
+pub enum BundledStatus {
+    Missing,
+    Current,
+    Outdated,
+}
+
+impl BundledStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            BundledStatus::Missing => "missing",
+            BundledStatus::Current => "current",
+            BundledStatus::Outdated => "outdated",
+        }
+    }
+}
+
 /// A user-level skills root for an integration that supports skills.
 #[derive(Clone, Debug)]
 pub struct Destination {
@@ -32,6 +51,17 @@ pub struct Destination {
     /// Expanded filesystem path.
     pub path: PathBuf,
     pub exists: bool,
+    pub status: BundledStatus,
+}
+
+/// Compare the installed `<root>/<skill>/SKILL.md` bytes with the embedded skill.
+pub fn destination_status(root: &Path, skill: &BundledSkill) -> BundledStatus {
+    let path = root.join(skill.name).join("SKILL.md");
+    match fs::read(&path) {
+        Ok(bytes) if bytes == skill.content.as_bytes() => BundledStatus::Current,
+        Ok(_) => BundledStatus::Outdated,
+        Err(_) => BundledStatus::Missing,
+    }
 }
 
 /// User-level skill roots offered for bundled-skill installation.
@@ -46,11 +76,16 @@ pub fn skill_destinations() -> Vec<Destination> {
             let root = format!("{base}/skills");
             let path = config::expand_path(&root);
             let exists = path.is_dir();
+            let status = SKILLS
+                .first()
+                .map(|skill| destination_status(&path, skill))
+                .unwrap_or(BundledStatus::Missing);
             Some(Destination {
                 integration: integration.name,
                 root,
                 path,
                 exists,
+                status,
             })
         })
         .collect()
@@ -115,6 +150,26 @@ mod tests {
         fs::write(&path, "custom").unwrap();
         install(skill, &root, true).unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), skill.content);
+    }
+
+    #[test]
+    fn destination_status_detects_missing_current_and_outdated() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("skills");
+        let skill = &SKILLS[0];
+        assert_eq!(destination_status(&root, skill), BundledStatus::Missing);
+        assert_eq!(BundledStatus::Missing.as_str(), "missing");
+
+        install(skill, &root, false).unwrap();
+        assert_eq!(destination_status(&root, skill), BundledStatus::Current);
+        assert_eq!(BundledStatus::Current.as_str(), "current");
+
+        fs::write(root.join(skill.name).join("SKILL.md"), "old content").unwrap();
+        assert_eq!(destination_status(&root, skill), BundledStatus::Outdated);
+        assert_eq!(BundledStatus::Outdated.as_str(), "outdated");
+
+        fs::remove_dir_all(&root).unwrap();
+        assert_eq!(destination_status(&root, skill), BundledStatus::Missing);
     }
 
     #[test]

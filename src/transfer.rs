@@ -475,6 +475,39 @@ pub fn import_path(
     history_root: &Path,
     trash: &Path,
 ) -> Result<ImportReport> {
+    import_path_many(
+        source,
+        kind,
+        std::slice::from_ref(dest),
+        conflict,
+        dry_run,
+        allow_invalid,
+        lint_cfg,
+        history_cfg,
+        history_root,
+        trash,
+    )
+}
+
+/// Import skills or flat assets from a directory, Markdown file, or zip into
+/// multiple destination roots. The source is extracted, enumerated, loaded,
+/// and linted once; conflicts and writes are applied per destination.
+#[allow(clippy::too_many_arguments)]
+pub fn import_path_many(
+    source: &Path,
+    kind: Kind,
+    destinations: &[Source],
+    conflict: Conflict,
+    dry_run: bool,
+    allow_invalid: bool,
+    lint_cfg: &LintCfg,
+    history_cfg: &crate::config::HistoryCfg,
+    history_root: &Path,
+    trash: &Path,
+) -> Result<ImportReport> {
+    if destinations.is_empty() {
+        bail!("at least one destination is required");
+    }
     let staging = tempfile::tempdir().context("creating import staging directory")?;
     let root = if source.is_dir() {
         source.to_path_buf()
@@ -510,7 +543,7 @@ pub fn import_path(
         }
     }
 
-    let dest_root = dest.resolved();
+    let dest_roots: Vec<PathBuf> = destinations.iter().map(Source::resolved).collect();
     let mut report = ImportReport {
         imported: Vec::new(),
         skipped: 0,
@@ -519,6 +552,7 @@ pub fn import_path(
     };
 
     for candidate in candidates {
+        let source_display = candidate.display().to_string();
         let asset = match Asset::load(&candidate, kind, "import") {
             Ok(asset) => asset,
             Err(error) => {
@@ -529,7 +563,7 @@ pub fn import_path(
                         .file_stem()
                         .map(|name| name.to_string_lossy().into_owned())
                         .unwrap_or_else(|| "asset".into()),
-                    source: candidate.display().to_string(),
+                    source: source_display,
                     path: None,
                     action: "failed".into(),
                     diagnostics: vec![Diagnostic {
@@ -547,7 +581,7 @@ pub fn import_path(
             report.imported.push(Imported {
                 kind: kind.as_str(),
                 name: asset.name.clone(),
-                source: candidate.display().to_string(),
+                source: source_display,
                 path: None,
                 action: "invalid".into(),
                 diagnostics: diagnostics.diagnostics,
@@ -556,80 +590,82 @@ pub fn import_path(
         }
 
         let slug = slug_for(&asset);
-        let base = if kind == Kind::Skill {
-            dest_root.join(&slug)
-        } else {
-            dest_root.join(format!("{slug}.md"))
-        };
-        let mut destination = base.clone();
-        if destination.exists() {
-            match conflict {
-                Conflict::Skip => {
-                    report.skipped += 1;
-                    report.imported.push(Imported {
-                        kind: kind.as_str(),
-                        name: asset.name.clone(),
-                        source: candidate.display().to_string(),
-                        path: Some(destination.display().to_string()),
-                        action: "skipped".into(),
-                        diagnostics: diagnostics.diagnostics,
-                    });
-                    continue;
-                }
-                Conflict::Overwrite => {}
-                Conflict::Rename => {
-                    destination = unique_destination(base.clone(), kind);
+        for dest_root in &dest_roots {
+            let base = if kind == Kind::Skill {
+                dest_root.join(&slug)
+            } else {
+                dest_root.join(format!("{slug}.md"))
+            };
+            let mut destination = base.clone();
+            if destination.exists() {
+                match conflict {
+                    Conflict::Skip => {
+                        report.skipped += 1;
+                        report.imported.push(Imported {
+                            kind: kind.as_str(),
+                            name: asset.name.clone(),
+                            source: source_display.clone(),
+                            path: Some(destination.display().to_string()),
+                            action: "skipped".into(),
+                            diagnostics: diagnostics.diagnostics.clone(),
+                        });
+                        continue;
+                    }
+                    Conflict::Overwrite => {}
+                    Conflict::Rename => {
+                        destination = unique_destination(base.clone(), kind);
+                    }
                 }
             }
-        }
 
-        let existed = destination.exists();
-        let action = if existed {
-            "overwritten"
-        } else if destination != base {
-            "renamed"
-        } else {
-            "imported"
-        };
-        if !dry_run
-            && let Err(error) = install_candidate(
-                &candidate,
-                kind,
-                &destination,
-                existed,
-                &dest_root,
-                history_root,
-                history_cfg,
-                trash,
-            )
-        {
-            report.failed += 1;
+            let existed = destination.exists();
+            let action = if existed {
+                "overwritten"
+            } else if destination != base {
+                "renamed"
+            } else {
+                "imported"
+            };
+            if !dry_run
+                && let Err(error) = install_candidate(
+                    &candidate,
+                    kind,
+                    &destination,
+                    existed,
+                    dest_root,
+                    history_root,
+                    history_cfg,
+                    trash,
+                )
+            {
+                report.failed += 1;
+                report.imported.push(Imported {
+                    kind: kind.as_str(),
+                    name: asset.name.clone(),
+                    source: source_display.clone(),
+                    path: None,
+                    action: "failed".into(),
+                    diagnostics: vec![Diagnostic {
+                        severity: lint::Severity::Error,
+                        field: "copy".into(),
+                        message: format!("{error:#}"),
+                    }],
+                });
+                continue;
+            }
             report.imported.push(Imported {
                 kind: kind.as_str(),
                 name: asset.name.clone(),
-                source: candidate.display().to_string(),
-                path: None,
-                action: "failed".into(),
-                diagnostics: vec![Diagnostic {
-                    severity: lint::Severity::Error,
-                    field: "copy".into(),
-                    message: format!("{error:#}"),
-                }],
+                source: source_display.clone(),
+                path: Some(destination.display().to_string()),
+                action: if dry_run {
+                    format!("would-{action}")
+                } else {
+                    action.into()
+                },
+                diagnostics: diagnostics.diagnostics.clone(),
             });
-            continue;
         }
-        report.imported.push(Imported {
-            kind: kind.as_str(),
-            name: asset.name,
-            source: candidate.display().to_string(),
-            path: Some(destination.display().to_string()),
-            action: if dry_run {
-                format!("would-{action}")
-            } else {
-                action.into()
-            },
-            diagnostics: diagnostics.diagnostics,
-        });
     }
 
     Ok(report)
@@ -923,5 +959,282 @@ mod tests {
         .unwrap();
         assert_eq!(report.failed, 0);
         assert!(dest.path().join("reviewer.md").is_file());
+    }
+
+    #[test]
+    fn imports_skill_bundle_references_to_multiple_destinations() {
+        let work = tempfile::tempdir().unwrap();
+        let source_root = work.path().join("source");
+        fs::create_dir_all(&source_root).unwrap();
+        let manifest = setup_skill(&source_root);
+        let skill_dir = manifest.parent().unwrap();
+        fs::create_dir_all(skill_dir.join("references")).unwrap();
+        fs::write(skill_dir.join("references/guide.md"), "GUIDE\n").unwrap();
+
+        let first = tempfile::tempdir().unwrap();
+        let second = tempfile::tempdir().unwrap();
+        let destinations = vec![
+            Source::new(Kind::Skill, first.path().to_string_lossy()),
+            Source::new(Kind::Skill, second.path().to_string_lossy()),
+        ];
+        let report = import_path_many(
+            &source_root,
+            Kind::Skill,
+            &destinations,
+            Conflict::Skip,
+            false,
+            false,
+            &LintCfg::default(),
+            &crate::config::HistoryCfg::default(),
+            &work.path().join("history"),
+            &work.path().join("trash"),
+        )
+        .unwrap();
+        assert_eq!(report.failed, 0);
+        assert_eq!(report.skipped, 0);
+        assert_eq!(report.imported.len(), 2);
+        for item in &report.imported {
+            assert_eq!(item.action, "imported");
+        }
+        for root in [first.path(), second.path()] {
+            let installed = root.join("demo");
+            assert!(installed.join("SKILL.md").is_file());
+            assert_eq!(
+                fs::read_to_string(installed.join("scripts/run.sh")).unwrap(),
+                "echo hi\n"
+            );
+            assert_eq!(
+                fs::read_to_string(installed.join("references/guide.md")).unwrap(),
+                "GUIDE\n"
+            );
+        }
+
+        let asset = Asset::load(&manifest, Kind::Skill, "test").unwrap();
+        let archive = work.path().join("demo.zip");
+        export_asset(
+            &asset,
+            &archive,
+            Format::Zip,
+            false,
+            &work.path().join("trash"),
+        )
+        .unwrap();
+        let third = tempfile::tempdir().unwrap();
+        let fourth = tempfile::tempdir().unwrap();
+        let destinations = vec![
+            Source::new(Kind::Skill, third.path().to_string_lossy()),
+            Source::new(Kind::Skill, fourth.path().to_string_lossy()),
+        ];
+        let report = import_path_many(
+            &archive,
+            Kind::Skill,
+            &destinations,
+            Conflict::Skip,
+            false,
+            false,
+            &LintCfg::default(),
+            &crate::config::HistoryCfg::default(),
+            &work.path().join("history"),
+            &work.path().join("trash"),
+        )
+        .unwrap();
+        assert_eq!(report.failed, 0);
+        assert_eq!(report.imported.len(), 2);
+        for root in [third.path(), fourth.path()] {
+            assert!(root.join("demo/SKILL.md").is_file());
+            assert_eq!(
+                fs::read_to_string(root.join("demo/references/guide.md")).unwrap(),
+                "GUIDE\n"
+            );
+            assert_eq!(
+                fs::read_to_string(root.join("demo/scripts/run.sh")).unwrap(),
+                "echo hi\n"
+            );
+        }
+    }
+
+    #[test]
+    fn conflicts_apply_per_destination() {
+        let work = tempfile::tempdir().unwrap();
+        let source_root = work.path().join("source");
+        fs::create_dir_all(&source_root).unwrap();
+        let manifest = setup_skill(&source_root);
+        let fresh_content = fs::read_to_string(&manifest).unwrap();
+
+        let first = tempfile::tempdir().unwrap();
+        let second = tempfile::tempdir().unwrap();
+        let third = tempfile::tempdir().unwrap();
+        fs::create_dir_all(first.path().join("demo")).unwrap();
+        fs::write(first.path().join("demo/SKILL.md"), "OLD-ONE").unwrap();
+        fs::write(second.path().join("keep.txt"), "unrelated").unwrap();
+
+        let history_root = work.path().join("history");
+        let trash = work.path().join("trash");
+        let cfg = LintCfg::default();
+        let history_cfg = crate::config::HistoryCfg::default();
+        let dest = |root: &Path| Source::new(Kind::Skill, root.to_string_lossy());
+
+        let report = import_path_many(
+            &source_root,
+            Kind::Skill,
+            &[dest(first.path()), dest(second.path())],
+            Conflict::Skip,
+            false,
+            false,
+            &cfg,
+            &history_cfg,
+            &history_root,
+            &trash,
+        )
+        .unwrap();
+        assert_eq!(report.failed, 0);
+        assert_eq!(report.skipped, 1);
+        assert_eq!(report.imported.len(), 2);
+        assert_eq!(
+            fs::read_to_string(first.path().join("demo/SKILL.md")).unwrap(),
+            "OLD-ONE"
+        );
+        assert_eq!(
+            fs::read_to_string(second.path().join("demo/SKILL.md")).unwrap(),
+            fresh_content
+        );
+
+        let report = import_path_many(
+            &source_root,
+            Kind::Skill,
+            &[dest(first.path()), dest(third.path())],
+            Conflict::Rename,
+            false,
+            false,
+            &cfg,
+            &history_cfg,
+            &history_root,
+            &trash,
+        )
+        .unwrap();
+        assert_eq!(report.failed, 0);
+        assert_eq!(report.imported.len(), 2);
+        assert!(first.path().join("demo-2/SKILL.md").is_file());
+        assert!(third.path().join("demo/SKILL.md").is_file());
+        assert!(report.imported.iter().any(|item| item.action == "renamed"));
+        assert!(report.imported.iter().any(|item| item.action == "imported"));
+
+        fs::write(second.path().join("demo/SKILL.md"), "OLD-TWO").unwrap();
+        let report = import_path_many(
+            &source_root,
+            Kind::Skill,
+            &[dest(first.path()), dest(second.path())],
+            Conflict::Overwrite,
+            false,
+            false,
+            &cfg,
+            &history_cfg,
+            &history_root,
+            &trash,
+        )
+        .unwrap();
+        assert_eq!(report.failed, 0);
+        assert_eq!(report.imported.len(), 2);
+        assert!(
+            report
+                .imported
+                .iter()
+                .all(|item| item.action == "overwritten")
+        );
+        assert_eq!(
+            fs::read_to_string(first.path().join("demo/SKILL.md")).unwrap(),
+            fresh_content
+        );
+        assert_eq!(
+            fs::read_to_string(second.path().join("demo/SKILL.md")).unwrap(),
+            fresh_content
+        );
+        for root in [first.path(), second.path()] {
+            let snapshots = history::list(&history_root, &root.join("demo"), true).unwrap();
+            assert!(!snapshots.is_empty());
+            assert!(
+                snapshots
+                    .iter()
+                    .any(|snapshot| snapshot.files.iter().any(|file| file.path == "SKILL.md"))
+            );
+        }
+    }
+
+    #[test]
+    fn multi_destination_dry_run_writes_nothing() {
+        let work = tempfile::tempdir().unwrap();
+        let source_root = work.path().join("source");
+        fs::create_dir_all(&source_root).unwrap();
+        setup_skill(&source_root);
+        let first = tempfile::tempdir().unwrap();
+        let second = tempfile::tempdir().unwrap();
+        let destinations = [
+            Source::new(Kind::Skill, first.path().to_string_lossy()),
+            Source::new(Kind::Skill, second.path().to_string_lossy()),
+        ];
+        let report = import_path_many(
+            &source_root,
+            Kind::Skill,
+            &destinations,
+            Conflict::Skip,
+            true,
+            false,
+            &LintCfg::default(),
+            &crate::config::HistoryCfg::default(),
+            &work.path().join("history"),
+            &work.path().join("trash"),
+        )
+        .unwrap();
+        assert!(report.dry_run);
+        assert_eq!(report.failed, 0);
+        assert_eq!(report.imported.len(), 2);
+        assert!(
+            report
+                .imported
+                .iter()
+                .all(|item| item.action == "would-imported")
+        );
+        assert!(!first.path().join("demo").exists());
+        assert!(!second.path().join("demo").exists());
+    }
+
+    #[test]
+    fn lint_failure_prevents_all_destination_writes() {
+        let work = tempfile::tempdir().unwrap();
+        let source_root = work.path().join("source");
+        fs::create_dir_all(source_root.join("bad")).unwrap();
+        fs::write(
+            source_root.join("bad/SKILL.md"),
+            "---\nname: bad\n---\n\nA body long enough to pass the body check.",
+        )
+        .unwrap();
+        let first = tempfile::tempdir().unwrap();
+        let second = tempfile::tempdir().unwrap();
+        let destinations = [
+            Source::new(Kind::Skill, first.path().to_string_lossy()),
+            Source::new(Kind::Skill, second.path().to_string_lossy()),
+        ];
+        let report = import_path_many(
+            &source_root,
+            Kind::Skill,
+            &destinations,
+            Conflict::Skip,
+            false,
+            false,
+            &LintCfg::default(),
+            &crate::config::HistoryCfg::default(),
+            &work.path().join("history"),
+            &work.path().join("trash"),
+        )
+        .unwrap();
+        assert_eq!(report.failed, 1);
+        assert_eq!(report.imported.len(), 1);
+        assert_eq!(report.imported[0].action, "invalid");
+        assert!(report.imported[0].path.is_none());
+        assert!(report.imported[0].diagnostics.iter().any(|diagnostic| {
+            diagnostic.field == "description" && diagnostic.severity == lint::Severity::Error
+        }));
+        assert!(!first.path().join("bad").exists());
+        assert!(!second.path().join("bad").exists());
     }
 }

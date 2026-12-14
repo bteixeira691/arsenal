@@ -193,6 +193,8 @@ pub struct Behavior {
     pub confirm_delete: bool,
     /// Move deleted files to the trash directory instead of unlinking.
     pub trash: bool,
+    /// Show configured integration roots that do not exist on disk yet.
+    pub show_missing_sources: bool,
 }
 
 impl Default for Behavior {
@@ -201,6 +203,7 @@ impl Default for Behavior {
             scan_depth: 4,
             confirm_delete: true,
             trash: true,
+            show_missing_sources: false,
         }
     }
 }
@@ -571,7 +574,7 @@ impl Source {
 }
 
 fn default_sources() -> Vec<Source> {
-    let mut sources = crate::integrations::sources();
+    let mut sources = crate::integrations::existing_sources();
     sources.push(Source::new(Kind::Snippet, "~/.config/arsenal/snippets"));
     sources.push(Source::new(Kind::Snippet, "./.arsenal/snippets"));
     sources
@@ -809,6 +812,8 @@ pub const CONFIG_HEADER: &str = "\
 #       other kinds are *.md files, scanned recursively up to `behavior.scan_depth`.
 #       Extra folders added with `arsenal sources add` or the TUI's A key live in
 #       config.sources.toml next to this file; this file is never rewritten by them.
+#       Set `behavior.show_missing_sources = true` to show missing integration
+#       roots in the TUI Sources tab.
 #
 # Built-in presets: dark, light, mono.
 #
@@ -944,6 +949,7 @@ mod tests {
         let warnings = config.normalize();
         assert!(warnings.is_empty(), "{warnings:?}");
         assert!(!config.behavior.confirm_delete);
+        assert!(!config.behavior.show_missing_sources);
         assert_eq!(config.keys.get("quit").map(String::as_str), Some("ctrl-q"));
         assert_eq!(config.keys.get("search").map(String::as_str), Some("/"));
         assert_eq!(config.sources.len(), Config::default().sources.len());
@@ -1065,6 +1071,16 @@ mod tests {
                 .iter()
                 .any(|candidate| candidate.resolved() == extra)
         );
+    }
+
+    #[test]
+    fn show_missing_sources_roundtrips_and_defaults_false() {
+        assert!(!Config::default().behavior.show_missing_sources);
+        let config: Config = toml::from_str("[behavior]\nshow_missing_sources = true\n").unwrap();
+        assert!(config.behavior.show_missing_sources);
+        let text = config.to_toml().unwrap();
+        let parsed: Config = toml::from_str(&text).unwrap();
+        assert!(parsed.behavior.show_missing_sources);
     }
 
     #[test]
