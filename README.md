@@ -68,6 +68,18 @@ arsenal uninstall                        # remove Arsenal itself
 On first launch Arsenal writes a commented configuration to
 `~/.config/arsenal/config.toml` and scans the conventional source roots.
 
+## Bundled skill
+
+This repository ships [`skills/discovery-skills`](skills/discovery-skills/SKILL.md),
+a meta-skill that routes each prompt to the installed skills that improve the
+result. Install it into your agent's skill root:
+
+```sh
+arsenal install https://github.com/bteixeira691/arsenal/tree/main/skills/discovery-skills
+# or from a checkout
+arsenal import ./skills/discovery-skills
+```
+
 ## Integrations
 
 Arsenal discovers the documented user and project roots for the major agent
