@@ -3,6 +3,7 @@
 mod ai;
 mod app;
 mod asset;
+mod bundled;
 mod config;
 mod editor;
 mod history;
@@ -87,6 +88,9 @@ enum Command {
         /// Destination root (default: first configured source for the kind)
         #[arg(long, value_name = "PATH")]
         dest: Option<PathBuf>,
+        /// Destination integration id: omp, claude, opencode, codex, pi, gemini, agents
+        #[arg(long, value_name = "ID")]
+        integration: Option<String>,
         /// Override the installed name
         #[arg(long)]
         name: Option<String>,
@@ -193,6 +197,9 @@ enum Command {
         /// Destination root (default: first configured source for the kind)
         #[arg(long, value_name = "PATH")]
         dest: Option<PathBuf>,
+        /// Destination integration id: omp, claude, opencode, codex, pi, gemini, agents
+        #[arg(long, value_name = "ID")]
+        integration: Option<String>,
         /// Conflict policy: skip, overwrite, rename
         #[arg(long, value_name = "POLICY", default_value = "skip")]
         on_conflict: String,
@@ -242,6 +249,21 @@ enum Command {
     },
     /// Uninstall Arsenal itself
     Uninstall,
+    /// Install Arsenal's bundled skills into an agent integration
+    Bundled {
+        /// Integration id: omp, claude, opencode, codex, pi, gemini, agents
+        #[arg(long, value_name = "ID")]
+        integration: Option<String>,
+        /// Destination skills root (overrides --integration)
+        #[arg(long, value_name = "PATH")]
+        dest: Option<PathBuf>,
+        /// Overwrite an existing copy
+        #[arg(long)]
+        force: bool,
+        /// Emit JSON
+        #[arg(long)]
+        json: bool,
+    },
     /// List supported agent-tool integration roots
     Integrations {
         /// Emit JSON (one object per root) for scripting
@@ -356,6 +378,7 @@ fn run(cli: Cli) -> Result<()> {
             source,
             kind,
             dest,
+            integration,
             name,
             reference,
             subdir,
@@ -368,18 +391,7 @@ fn run(cli: Cli) -> Result<()> {
             let kind = Kind::parse_loose(&kind).ok_or_else(|| {
                 anyhow::anyhow!("unknown kind `{kind}` (skill, agent, command, rule, snippet)")
             })?;
-            let dest = match dest {
-                Some(path) => config::expand_path(&path.to_string_lossy()),
-                None => cfg
-                    .install_source(kind)
-                    .map(Source::resolved)
-                    .ok_or_else(|| {
-                        anyhow::anyhow!(
-                            "no source configured for {}s; add [[sources]] or pass --dest",
-                            kind.plural()
-                        )
-                    })?,
-            };
+            let dest = resolve_cli_destination(&cfg, kind, dest, integration.as_deref())?;
             let request = install::Request {
                 url: source,
                 kind,
@@ -472,6 +484,7 @@ fn run(cli: Cli) -> Result<()> {
             path,
             kind,
             dest,
+            integration,
             on_conflict,
             dry_run,
             allow_invalid,
@@ -483,6 +496,12 @@ fn run(cli: Cli) -> Result<()> {
             }
             let kind =
                 parse_kind(Some(kind))?.ok_or_else(|| anyhow::anyhow!("--kind is required"))?;
+            let dest = Some(resolve_cli_destination(
+                &cfg,
+                kind,
+                dest,
+                integration.as_deref(),
+            )?);
             import_command(
                 &cfg,
                 &path,
@@ -540,10 +559,20 @@ fn run(cli: Cli) -> Result<()> {
                 None => mcp::serve(cfg, config_path),
             }
         }
+        Some(Command::Bundled {
+            integration,
+            dest,
+            force,
+            json,
+        }) => bundled_command(integration, dest, force, json),
         Some(Command::Uninstall) => uninstall_self(),
         None => {
+            let first_run = !config_path.exists();
             let (cfg, warnings) = load_config(&config_path, &cli.roots)?;
-            let app = App::new(cfg, config_path, warnings, cli.query.unwrap_or_default());
+            let mut app = App::new(cfg, config_path, warnings, cli.query.unwrap_or_default());
+            if first_run {
+                app.open_bundled();
+            }
             run_tui(app)
         }
     }
@@ -591,6 +620,103 @@ fn integrations_command(json: bool) -> Result<()> {
             if root.exists { "ok" } else { "missing" },
             compact_home(&root.path)
         );
+    }
+    Ok(())
+}
+
+fn resolve_cli_destination(
+    cfg: &Config,
+    kind: Kind,
+    dest: Option<PathBuf>,
+    integration: Option<&str>,
+) -> Result<PathBuf> {
+    if dest.is_some() && integration.is_some() {
+        anyhow::bail!("pass either --dest or --integration, not both");
+    }
+    if let Some(path) = dest {
+        return Ok(config::expand_path(&path.to_string_lossy()));
+    }
+    if let Some(id) = integration {
+        let integration = integrations::find(id).ok_or_else(|| {
+            anyhow::anyhow!("unknown integration `{id}` ({})", integrations::ids())
+        })?;
+        if !integration.kinds.contains(&kind) {
+            anyhow::bail!(
+                "integration {} does not support {}s",
+                integration.name,
+                kind.plural()
+            );
+        }
+        let base = integration.user_bases.first().ok_or_else(|| {
+            anyhow::anyhow!(
+                "integration {} has no user-level {} root; pass --dest",
+                integration.name,
+                kind.plural()
+            )
+        })?;
+        return Ok(config::expand_path(&format!("{base}/{}", kind.plural())));
+    }
+    cfg.install_source(kind)
+        .map(Source::resolved)
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "no source configured for {}s; add [[sources]] or pass --dest",
+                kind.plural()
+            )
+        })
+}
+
+fn bundled_command(
+    integration: Option<String>,
+    dest: Option<PathBuf>,
+    force: bool,
+    json: bool,
+) -> Result<()> {
+    if integration.is_some() && dest.is_some() {
+        anyhow::bail!("pass either --integration or --dest, not both");
+    }
+    let root = if let Some(path) = dest {
+        config::expand_path(&path.to_string_lossy())
+    } else if let Some(id) = integration {
+        let integration = integrations::find(&id).ok_or_else(|| {
+            anyhow::anyhow!("unknown integration `{id}` ({})", integrations::ids())
+        })?;
+        if !integration.kinds.contains(&Kind::Skill) {
+            anyhow::bail!("integration {} does not support skills", integration.name);
+        }
+        let base = integration.user_bases.first().ok_or_else(|| {
+            anyhow::anyhow!(
+                "integration {} has no user-level skills root; pass --dest",
+                integration.name
+            )
+        })?;
+        config::expand_path(&format!("{base}/skills"))
+    } else {
+        anyhow::bail!(
+            "pass --integration ID or --dest PATH (integrations: {})",
+            integrations::ids()
+        );
+    };
+    let mut installed = Vec::new();
+    for skill in bundled::SKILLS {
+        let path = bundled::install(skill, &root, force)?;
+        installed.push((skill, path));
+    }
+    if json {
+        let items: Vec<_> = installed
+            .iter()
+            .map(|(skill, path)| {
+                serde_json::json!({
+                    "name": skill.name,
+                    "path": path.display().to_string(),
+                })
+            })
+            .collect();
+        println!("{}", serde_json::to_string_pretty(&items)?);
+    } else {
+        for (skill, path) in installed {
+            println!("installed skill `{}` -> {}", skill.name, path.display());
+        }
     }
     Ok(())
 }

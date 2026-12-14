@@ -12,6 +12,7 @@ use fuzzy_matcher::skim::SkimMatcherV2;
 use ratatui_textarea::TextArea;
 
 use crate::asset::{self, Asset, CreateError, Kind};
+use crate::bundled;
 use crate::config::{self, Config, Level, Source};
 use crate::history;
 use crate::install;
@@ -51,6 +52,7 @@ pub enum Mode {
     Lint,
     History,
     Import,
+    Bundled,
 }
 
 impl Mode {
@@ -70,6 +72,7 @@ impl Mode {
             Mode::Lint => "LINT",
             Mode::History => "HISTORY",
             Mode::Import => "IMPORT",
+            Mode::Bundled => "BUNDLED",
         }
     }
 }
@@ -473,6 +476,13 @@ impl ImportField {
 }
 
 #[derive(Clone, Debug)]
+pub struct BundledState {
+    pub destinations: Vec<bundled::Destination>,
+    pub selected: usize,
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug)]
 pub struct ImportForm {
     pub path: TextInput,
     pub kind: Kind,
@@ -660,6 +670,7 @@ pub struct App {
     pub saving: bool,
     pub source_form: Option<SourceForm>,
     pub import_form: Option<ImportForm>,
+    pub bundled: Option<BundledState>,
     pub lint_view: Option<LintState>,
     pub current_lint: Option<lint::Report>,
     pub history_view: Option<HistoryState>,
@@ -728,6 +739,7 @@ impl App {
             saving: false,
             source_form: None,
             import_form: None,
+            bundled: None,
             lint_view: None,
             current_lint: None,
             history_view: None,
@@ -1313,6 +1325,75 @@ impl App {
         self.input.clear();
     }
 
+    pub fn open_bundled(&mut self) {
+        let destinations = bundled::skill_destinations();
+        let selected = destinations
+            .iter()
+            .position(|destination| destination.exists)
+            .unwrap_or(0);
+        self.bundled = Some(BundledState {
+            destinations,
+            selected,
+            error: None,
+        });
+        self.mode = Mode::Bundled;
+    }
+
+    fn on_bundled(&mut self, key: KeyEvent) {
+        let Some(mut state) = self.bundled.take() else {
+            self.mode = Mode::Normal;
+            return;
+        };
+        match key.code {
+            KeyCode::Esc => {
+                self.mode = Mode::Normal;
+                return;
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                let len = state.destinations.len();
+                if len > 0 {
+                    state.selected = (state.selected + len - 1) % len;
+                    state.error = None;
+                }
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                let len = state.destinations.len();
+                if len > 0 {
+                    state.selected = (state.selected + 1) % len;
+                    state.error = None;
+                }
+            }
+            KeyCode::Enter | KeyCode::Char('f') => {
+                let force = key.code == KeyCode::Char('f');
+                let Some(destination) = state.destinations.get(state.selected).cloned() else {
+                    state.error = Some("No integrations available.".into());
+                    self.bundled = Some(state);
+                    return;
+                };
+                let skill = &bundled::SKILLS[0];
+                match bundled::install(skill, &destination.path, force) {
+                    Ok(path) => {
+                        self.mode = Mode::Normal;
+                        self.reload(false);
+                        self.reveal_path(&path);
+                        self.set_status(
+                            format!(
+                                "Installed bundled skill `{}` -> {}",
+                                skill.name,
+                                path.display()
+                            ),
+                            Level::Success,
+                        );
+                        return;
+                    }
+                    Err(error) => state.error = Some(format!("{error:#}")),
+                }
+            }
+            _ => {}
+        }
+        self.bundled = Some(state);
+    }
+
     fn open_install_form(&mut self, kind: Kind) {
         self.install = Some(InstallForm::new(&self.cfg, kind));
         self.mode = Mode::Install;
@@ -1363,6 +1444,7 @@ impl App {
             Mode::Lint => self.on_lint(key),
             Mode::History => self.on_history(key),
             Mode::Import => self.on_import(key),
+            Mode::Bundled => self.on_bundled(key),
         }
     }
 
@@ -2577,6 +2659,7 @@ impl App {
             "lint" | "validate" => self.run_action(Action::Lint),
             "history" | "versions" => self.run_action(Action::History),
             "export" | "x" => self.run_action(Action::Export),
+            "bundled" | "bootstrap" => self.open_bundled(),
             "import" => {
                 self.run_action(Action::Import);
                 if let Some(path) = argument
@@ -3044,6 +3127,29 @@ mod tests {
             }
             other => panic!("expected install effect, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn bundled_command_opens_integration_picker() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_with_sources(dir.path());
+        app.run_command("bundled");
+        assert_eq!(app.mode, Mode::Bundled);
+        let state = app.bundled.as_ref().unwrap();
+        assert!(
+            state
+                .destinations
+                .iter()
+                .any(|destination| destination.integration == "Pi")
+        );
+        let before = state.selected;
+        let count = state.destinations.len();
+        app.on_key(key(KeyCode::Char('j')));
+        let after = app.bundled.as_ref().unwrap().selected;
+        assert_eq!(after, (before + 1) % count);
+        app.on_key(key(KeyCode::Esc));
+        assert_eq!(app.mode, Mode::Normal);
+        assert!(app.bundled.is_none());
     }
 
     #[test]

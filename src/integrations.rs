@@ -48,6 +48,13 @@ pub const INTEGRATIONS: &[Integration] = &[
         kinds: &[Kind::Skill],
     },
     Integration {
+        id: "pi",
+        name: "Pi",
+        user_bases: &["~/.pi/agent"],
+        project_bases: &["./.pi"],
+        kinds: &[Kind::Skill],
+    },
+    Integration {
         id: "gemini",
         name: "Gemini CLI",
         user_bases: &["~/.gemini"],
@@ -69,6 +76,28 @@ pub const INTEGRATIONS: &[Integration] = &[
         kinds: &[Kind::Skill],
     },
 ];
+
+/// Resolve an integration by id or display name (case-insensitive).
+pub fn find(id: &str) -> Option<Integration> {
+    let needle = id.trim().to_ascii_lowercase();
+    INTEGRATIONS.iter().copied().find(|integration| {
+        integration.id.eq_ignore_ascii_case(&needle)
+            || integration.name.eq_ignore_ascii_case(&needle)
+            || integration
+                .name
+                .replace(' ', "-")
+                .eq_ignore_ascii_case(&needle)
+    })
+}
+
+/// Comma-separated integration ids for error messages.
+pub fn ids() -> String {
+    INTEGRATIONS
+        .iter()
+        .map(|integration| integration.id)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
 
 /// Every configured integration root, as a labeled source.
 pub fn sources() -> Vec<Source> {
@@ -102,6 +131,8 @@ pub fn label_for_path(path: &str) -> Option<&'static str> {
         Some("OpenCode")
     } else if normalized.contains("/.codex/") {
         Some("Codex")
+    } else if normalized.contains("/.pi/") {
+        Some("Pi")
     } else if normalized.contains("/.gemini/") {
         Some("Gemini CLI")
     } else if normalized.contains("/.agents/") || normalized.contains("/.agent/") {
@@ -177,7 +208,32 @@ mod tests {
             Some("OpenCode")
         );
         assert_eq!(label_for_path("~/.codex/skills"), Some("Codex"));
+        assert_eq!(label_for_path("~/.pi/agent/skills"), Some("Pi"));
+        assert_eq!(label_for_path("./.pi/skills"), Some("Pi"));
         assert_eq!(label_for_path("./.github/skills"), Some("GitHub"));
         assert_eq!(label_for_path("~/custom/skills"), None);
+    }
+
+    #[test]
+    fn pi_integration_supports_user_and_project_skills() {
+        let pi = find("pi").unwrap();
+        assert_eq!(pi.name, "Pi");
+        assert_eq!(pi.user_bases, &["~/.pi/agent"]);
+        assert_eq!(pi.project_bases, &["./.pi"]);
+        assert!(pi.kinds.contains(&Kind::Skill));
+        assert!(sources().iter().any(|source| {
+            source.kind == Kind::Skill
+                && source.path == "~/.pi/agent/skills"
+                && source.label.as_deref() == Some("Pi")
+        }));
+    }
+
+    #[test]
+    fn find_matches_id_and_display_name() {
+        assert_eq!(find("claude").unwrap().id, "claude");
+        assert_eq!(find("Claude Code").unwrap().id, "claude");
+        assert!(find("open-code").is_none());
+        assert!(find("opencode").is_some());
+        assert!(find("nope").is_none());
     }
 }

@@ -149,6 +149,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         Mode::Lint => lint_modal(f, area, app, &theme),
         Mode::History => history_modal(f, area, app, &theme),
         Mode::Import => import_modal(f, area, app, &theme),
+        Mode::Bundled => bundled_modal(f, area, app, &theme),
         _ => {}
     }
     if app.mode == Mode::Edit && app.discard_prompt {
@@ -1180,6 +1181,12 @@ fn status_bar(f: &mut Frame, area: Rect, app: &App, theme: &ResolvedTheme) {
                 Style::new().fg(theme.muted),
             ));
         }
+        Mode::Bundled => {
+            spans.push(Span::styled(
+                " j/k select · enter install · f replace · esc skip",
+                Style::new().fg(theme.muted),
+            ));
+        }
         Mode::Help => {
             spans.push(Span::styled(
                 " j/k scroll · esc close",
@@ -1536,6 +1543,80 @@ fn install_modal(f: &mut Frame, area: Rect, app: &App, theme: &ResolvedTheme) {
             }),
     )));
 
+    f.render_widget(Paragraph::new(Text::from(lines)), inner);
+}
+
+fn bundled_modal(f: &mut Frame, area: Rect, app: &App, theme: &ResolvedTheme) {
+    let Some(state) = &app.bundled else {
+        return;
+    };
+    let width = (area.width.saturating_sub(4)).min(76);
+    let height = (state.destinations.len() as u16 + 8)
+        .max(10)
+        .min(area.height.saturating_sub(2));
+    let rect = centered(area, width, height);
+    f.render_widget(Clear, rect);
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::new().fg(theme.accent))
+        .title(Span::styled(
+            " Install bundled skill ",
+            Style::new().fg(theme.accent).add_modifier(Modifier::BOLD),
+        ));
+    let inner = block.inner(rect);
+    f.render_widget(block, rect);
+
+    let mut lines: Vec<Line<'static>> = vec![
+        Line::from(Span::styled(
+            "Choose an integration for discovery-skills:",
+            Style::new().fg(Color::Reset).add_modifier(Modifier::BOLD),
+        )),
+        Line::from(""),
+    ];
+    for (index, destination) in state.destinations.iter().enumerate() {
+        let selected = index == state.selected;
+        let marker = if selected { "› " } else { "  " };
+        let label = format!(
+            "{}{:<12} {}",
+            marker, destination.integration, destination.root
+        );
+        let mut style = if selected {
+            Style::new().fg(theme.accent).add_modifier(Modifier::BOLD)
+        } else {
+            Style::new().fg(Color::Reset)
+        };
+        if !selected {
+            style = style.fg(theme.muted);
+        }
+        lines.push(Line::from(vec![
+            Span::styled(truncate_width(&label, inner.width as usize), style),
+            Span::styled(
+                if destination.exists { "  ok" } else { "" },
+                Style::new().fg(theme.success),
+            ),
+        ]));
+    }
+    lines.push(Line::from(""));
+    let message = state
+        .error
+        .clone()
+        .unwrap_or_else(|| "enter installs into the highlighted integration".into());
+    lines.push(Line::from(Span::styled(
+        truncate_width(&message, inner.width as usize),
+        Style::new()
+            .fg(if state.error.is_some() {
+                theme.error
+            } else {
+                theme.muted
+            })
+            .add_modifier(if state.error.is_some() {
+                Modifier::BOLD
+            } else {
+                Modifier::empty()
+            }),
+    )));
     f.render_widget(Paragraph::new(Text::from(lines)), inner);
 }
 

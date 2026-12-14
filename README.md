@@ -72,13 +72,20 @@ On first launch Arsenal writes a commented configuration to
 
 This repository ships [`skills/discovery-skills`](skills/discovery-skills/SKILL.md),
 a meta-skill that routes each prompt to the installed skills that improve the
-result. Install it into your agent's skill root:
+result. The skill is embedded in the Arsenal binary: on first launch Arsenal
+opens an integration picker so you can install it into OMP, Claude Code,
+OpenCode, Codex, Pi, Gemini CLI, or Agents. Reopen the picker anytime with
+`:bundled`, or install from the shell:
 
 ```sh
-arsenal install https://github.com/bteixeira691/arsenal/tree/main/skills/discovery-skills
+arsenal bundled --integration claude
+arsenal bundled --integration pi --force
+arsenal bundled --dest ~/.custom/skills
 # or from a checkout
-arsenal import ./skills/discovery-skills
+arsenal import ./skills/discovery-skills --integration codex
 ```
+
+`install` and `import` also accept `--integration <id>` instead of `--dest`.
 
 ## Integrations
 
@@ -92,12 +99,17 @@ install/create forms.
 | Claude Code | `~/.claude` | `./.claude` | skills, agents, commands, rules |
 | OpenCode | `~/.config/opencode` | `./.opencode` | skills, agents, commands |
 | Codex | `~/.codex` | `./.codex` | skills |
+| Pi | `~/.pi/agent` | `./.pi` | skills |
 | Gemini CLI | `~/.gemini` | `./.gemini` | skills |
 | Agents | `~/.agents`, `~/.agent` | `./.agents`, `./.agent` | skills, agents, commands, rules |
 | GitHub | — | `./.github` | skills |
 
 Each root uses the tool's normal `<kind>s/` layout, for example
 `~/.config/opencode/skills/<name>/SKILL.md`.
+
+Integration ids (`omp`, `claude`, `opencode`, `codex`, `pi`, `gemini`,
+`agents`) select a destination with `--integration` on `install`, `import`,
+and `bundled`.
 
 When more than one destination exists, the create and install forms start at
 `choose integration`; select the target with `←`/`→` before submitting. With one
@@ -391,17 +403,19 @@ config; `config.toml` is not rewritten.
 ```text
 arsenal [--config PATH] [--root KIND=PATH]... [--query QUERY]
 arsenal list [--json] [--kind KIND] [--sort MODE] [--content]
-arsenal install <URL|owner/repo> [--kind KIND] [--dest PATH] [--name NAME]
-                [--ref REF] [--subdir PATH] [--force]
+arsenal install <URL|owner/repo> [--kind KIND] [--dest PATH]
+                [--integration ID] [--name NAME] [--ref REF]
+                [--subdir PATH] [--force]
 arsenal remove [NAME|PATH] [--kind KIND] [--purge]
 arsenal lint [QUERY] [--kind KIND] [--json] [--strict]
 arsenal history <ASSET> [--kind KIND] [--json]
 arsenal diff <ASSET> [--kind KIND] [--from N] [--to N]
 arsenal restore <ASSET> --version N [--kind KIND]
 arsenal export <ASSET> [--to PATH] [--format zip|dir] [--force]
-arsenal import <PATH> [--kind KIND] [--dest PATH]
+arsenal import <PATH> [--kind KIND] [--dest PATH] [--integration ID]
                 [--on-conflict skip|overwrite|rename] [--dry-run]
                 [--allow-invalid] [--json]
+arsenal bundled [--integration ID] [--dest PATH] [--force] [--json]
 arsenal test <ASSET> --message TEXT [--model ID] [--arg KEY=VALUE]...
                 [--json] [--no-stream]
 arsenal runs <ASSET> [--kind KIND] [--json]
