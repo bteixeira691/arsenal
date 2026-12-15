@@ -65,9 +65,12 @@ arsenal suggest "deploy a service"       # rank skills for a prompt
 arsenal new skill incident-runbook --description "Incident response"
 arsenal duplicates                       # find identical assets
 arsenal sync incident-runbook --integration claude --dry-run
+arsenal sources prune --dry-run          # preview removing missing integration roots
 arsenal mcp                              # expose assets to an agent over MCP
 arsenal uninstall                        # remove Arsenal itself
 ```
+
+Inside the TUI, `:suggest deploy a service` opens the same ranking in a picker.
 
 On first launch Arsenal writes a commented configuration to
 `~/.config/arsenal/config.toml` and scans the conventional source roots.
@@ -102,6 +105,9 @@ arsenal bundled --status                 # missing, current, or outdated
 # or from a checkout
 arsenal import ./skills/discovery-skills --integration codex
 ```
+
+Over MCP, the `install_bundled_skill` tool performs the same bundled-skill
+install into a documented integration root.
 
 `bundled`, `install`, and `import` accept `--integration <id>` instead of
 `--dest`; `--integration` is repeatable and the special id `all` targets every
@@ -271,6 +277,13 @@ and git/ssh/file URLs.
 - The TUI shows clone/copy progress and closes automatically on success.
 - `--force` replaces an existing destination by moving the old copy to trash.
 
+In the TUI install and import forms, focus the Source field and press `a` (or
+`A`) to toggle all matching visible sources for the selected kind; the field
+displays `all matching sources (N)`. Submitting runs the operation against
+every visible source of that kind, and the status line reports the destination
+count, for example `Import: 3 imported, 0 skipped, 0 failed (3 destinations)`
+or ``Installed skill `name` (4 file(s)) → 3 destinations``.
+
 ## Suggesting, creating, and editing assets
 
 Rank the assets that best match a prompt:
@@ -281,7 +294,9 @@ arsenal suggest deploy --kind command --json
 ```
 
 `--kind` defaults to `skill` and `--limit` to `5`; `--json` emits structured
-suggestions with their score and matched terms.
+suggestions with their score and matched terms. Ranking normalizes plurals and
+gerunds and matches a small set of synonyms, but exact matches always outrank
+synonym matches; the CLI flags, JSON shape, and ranking API are unchanged.
 
 Create an asset from the shell without opening the TUI:
 
@@ -310,6 +325,11 @@ Press `a` or use `:new agent` in the TUI:
 `enter` writes the scaffold and selects it. Existing files are never
 overwritten.
 
+In the TUI, `:suggest <PROMPT>` ranks assets with the same matcher (skills
+first) and opens a picker. `:duplicates` opens the picker on duplicate groups.
+In any picker, `j`/`k` or the arrow keys move, `enter` reveals the selected
+asset, and `esc` closes it.
+
 ## Duplicates and syncing
 
 Find assets with identical content across sources:
@@ -333,6 +353,11 @@ target roots are deduplicated. When duplicate asset names exist across roots,
 `--from PATH` selects the authoritative source. Conflicts default to `skip`;
 `--on-conflict` chooses `skip`, `overwrite`, or `rename`, and `--dry-run`
 reports the plan without writing.
+
+In the TUI, `:duplicates` opens the duplicate picker, and `:sync [ASSET]` syncs
+the current (or an exact named) asset into every other visible same-kind root,
+excluding the asset's own source. It uses `skip` conflict handling and reports
+the sync counts in the status line.
 
 ## Removing assets and Arsenal
 
@@ -468,16 +493,24 @@ Add a source from the TUI with `A`, or from the shell:
 ```sh
 arsenal sources add ~/extra-skills
 arsenal sources add ~/work/agent-assets --kind agent
-arsenal sources list [--json]
+arsenal sources list [--json] [--all]
 arsenal sources remove ~/extra-skills
+arsenal sources prune [--dry-run] [--json]
 ```
 
 Sources added this way are stored in `config.sources.toml` next to the main
 config; `config.toml` is not rewritten.
 
-By default the Sources view hides missing labeled integration roots. Set
-`[behavior].show_missing_sources = true` to show them; custom missing paths are
-always shown.
+`arsenal sources list` hides missing labeled integration roots by default;
+`--all` includes them. `arsenal sources prune` removes missing documented
+integration roots from both `config.toml` and `config.sources.toml`, preserving
+comments, custom paths, and existing directories. `--dry-run` reports what
+would be removed without writing; `--json` emits
+`{removed: [{kind, path, label}], kept, dry_run}`.
+
+By default the Sources tab and source pickers hide missing labeled integration
+roots; set `[behavior].show_missing_sources = true` to show them. Custom missing
+paths are always shown.
 
 ## CLI
 
@@ -514,9 +547,10 @@ arsenal runs <ASSET> [--kind KIND] [--json]
 arsenal mcp
 arsenal mcp health [--json]
 arsenal uninstall
-arsenal sources list [--json]
+arsenal sources list [--json] [--all]
 arsenal sources add <PATH> [--kind KIND]
 arsenal sources remove <PATH> [--kind KIND]
+arsenal sources prune [--dry-run] [--json]
 arsenal integrations [--json]
 arsenal config path
 arsenal config init [--force]
@@ -594,8 +628,19 @@ Tools:
 | `import_asset` | Import from a directory, Markdown file, or zip (`integration` supported) |
 | `test_asset` | Run a skill test and record metrics |
 | `list_test_runs` | Recorded test runs for an asset |
-| `list_sources` | Show configured roots, kinds, and existence |
+| `list_sources` | Show configured roots, kinds, and existence (visible sources only) |
 | `server_health` | Version, protocol, source status, asset counts, bundled skill installations, warnings |
+| `install_bundled_skill` | Install or update the bundled skill into a documented integration root (`integration` required; optional `force`) |
+
+`install_bundled_skill` requires `integration`, resolves that integration's
+documented user skill root, and adds it to the source overlay
+(`config.sources.toml`) if it is not configured yet. It installs or updates the
+bundled skill there (`force` defaults to `false` and reinstalls an up-to-date
+copy) and returns
+`{integration, root, source_added, skills: [{name, path, status_before, status_after}]}`.
+Onboarding therefore works even when the integration root has not been
+configured before. `list_sources` and `server_health` report only visible
+sources, respecting `show_missing_sources`.
 
 Health checks:
 
@@ -638,7 +683,7 @@ content = false              # search bodies by default
 scan_depth = 4
 confirm_delete = true
 trash = true                 # move deletes to the trash directory
-show_missing_sources = false # hide missing labeled integration roots in Sources
+show_missing_sources = false # hide missing labeled integration roots in Sources, pickers, sources list, and MCP
 
 [lint]
 max_name = 64
@@ -684,6 +729,9 @@ preset = "dark"              # dark | light | mono
 
 Keys changed in the `g k` editor are stored in `config.keys.toml`. Sources added
 with `A` or `arsenal sources add` are stored in `config.sources.toml`.
+`arsenal sources prune` removes missing documented integration roots from both
+`config.toml` and `config.sources.toml` while preserving comments, custom
+paths, and existing directories.
 
 ## Development
 

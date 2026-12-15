@@ -131,7 +131,7 @@ fn mcp_stdio_round_trip() {
     assert_eq!(mcp.request(2, "ping", json!({}))["result"], json!({}));
 
     let tools = mcp.request(3, "tools/list", json!({}));
-    assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 19);
+    assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 20);
 
     let created = mcp.tool(
         4,
@@ -612,5 +612,190 @@ fn server_health_reports_bundled_skills() {
             Some("missing" | "current" | "outdated")
         )
     }));
+    assert!(mcp.close().status.success());
+}
+
+#[test]
+fn list_sources_and_health_hide_missing_labeled_sources_by_default() {
+    let directory = tempfile::tempdir().unwrap();
+    let home = directory.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+    let active = directory.path().join("active-skills");
+    fs::create_dir_all(&active).unwrap();
+    let custom_missing = directory.path().join("custom-missing");
+    let config_path = directory.path().join("config.toml");
+    let write_config = |show_missing: bool| {
+        fs::write(
+            &config_path,
+            format!(
+                "[behavior]\nshow_missing_sources = {show_missing}\n\n\
+                 [[sources]]\nkind = \"skill\"\npath = \"{}\"\n\n\
+                 [[sources]]\nkind = \"skill\"\npath = \"{}\"\n\n\
+                 [[sources]]\nkind = \"skill\"\npath = \"~/.pi/agent/skills\"\nlabel = \"Pi\"\n",
+                active.display(),
+                custom_missing.display(),
+            ),
+        )
+        .unwrap();
+    };
+
+    write_config(false);
+    let mut mcp = Mcp::start_with(&config_path, &[], Some(&home));
+    let listed = mcp.tool(1, "list_sources", json!({}));
+    let sources = listed["sources"].as_array().unwrap();
+    assert_eq!(sources.len(), 2, "{listed}");
+    assert!(
+        sources
+            .iter()
+            .any(|source| source["path"] == json!(active.display().to_string()))
+    );
+    assert!(
+        sources
+            .iter()
+            .any(|source| source["path"] == json!(custom_missing.display().to_string()))
+    );
+    assert!(sources.iter().all(|source| source["label"] != json!("Pi")));
+
+    let health = mcp.tool(2, "server_health", json!({}));
+    assert_eq!(health["sources_total"], json!(2));
+    assert_eq!(health["sources"].as_array().unwrap().len(), 2);
+    assert_eq!(health["sources_active"], json!(1));
+    assert!(mcp.close().status.success());
+
+    write_config(true);
+    let mut mcp = Mcp::start_with(&config_path, &[], Some(&home));
+    let listed = mcp.tool(1, "list_sources", json!({}));
+    let sources = listed["sources"].as_array().unwrap();
+    assert_eq!(sources.len(), 3, "{listed}");
+    let pi = sources
+        .iter()
+        .find(|source| source["label"] == json!("Pi"))
+        .expect("labeled missing source shown");
+    assert_eq!(pi["path"], json!("~/.pi/agent/skills"));
+    assert_eq!(pi["exists"], json!(false));
+
+    let health = mcp.tool(2, "server_health", json!({}));
+    assert_eq!(health["sources_total"], json!(3));
+    assert_eq!(health["sources"].as_array().unwrap().len(), 3);
+    assert_eq!(health["sources_active"], json!(1));
+    assert!(mcp.close().status.success());
+}
+
+#[test]
+fn install_bundled_skill_adds_source_and_updates_bundled_files() {
+    let directory = tempfile::tempdir().unwrap();
+    let home = directory.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+    let config_path = directory.path().join("config.toml");
+    let mut mcp = Mcp::start_with(&config_path, &[], Some(&home));
+
+    let tools = mcp.request(1, "tools/list", json!({}));
+    let tool = tools["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["name"] == json!("install_bundled_skill"))
+        .expect("install_bundled_skill tool");
+    assert_eq!(tool["inputSchema"]["required"], json!(["integration"]));
+    assert!(tool["inputSchema"]["properties"].get("dest").is_none());
+    assert_eq!(
+        tool["inputSchema"]["properties"]["force"]["default"],
+        json!(false)
+    );
+
+    let before_sources = mcp.tool(2, "list_sources", json!({}));
+    assert!(
+        before_sources["sources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|source| source["label"] != json!("Pi"))
+    );
+
+    let installed = mcp.tool(3, "install_bundled_skill", json!({ "integration": "pi" }));
+    assert_eq!(installed["integration"], json!("Pi"));
+    assert_eq!(installed["root"], json!("~/.pi/agent/skills"));
+    assert_eq!(installed["source_added"], json!(true));
+    let skill = &installed["skills"][0];
+    assert_eq!(skill["name"], json!("discovery-skills"));
+    assert_eq!(skill["status_before"], json!("missing"));
+    assert_eq!(skill["status_after"], json!("current"));
+    let path = Path::new(skill["path"].as_str().unwrap());
+    assert_eq!(
+        path,
+        home.join(".pi/agent/skills/discovery-skills/SKILL.md")
+    );
+    assert!(path.is_file());
+    let original = fs::read_to_string(path).unwrap();
+    assert!(!original.is_empty());
+    let overlay = config_path.with_file_name("config.sources.toml");
+    let overlay_text = fs::read_to_string(&overlay).unwrap();
+    assert!(
+        overlay_text.contains("~/.pi/agent/skills"),
+        "{overlay_text}"
+    );
+    assert!(overlay_text.contains("label = \"Pi\""), "{overlay_text}");
+
+    let after_sources = mcp.tool(4, "list_sources", json!({}));
+    let pi_sources: Vec<_> = after_sources["sources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|source| source["label"] == json!("Pi"))
+        .collect();
+    assert_eq!(pi_sources.len(), 1, "{after_sources}");
+    assert_eq!(pi_sources[0]["path"], json!("~/.pi/agent/skills"));
+
+    let skipped = mcp.tool(5, "install_bundled_skill", json!({ "integration": "pi" }));
+    assert_eq!(skipped["source_added"], json!(false));
+    assert_eq!(skipped["skills"][0]["status_before"], json!("current"));
+    assert_eq!(skipped["skills"][0]["status_after"], json!("current"));
+    let source_count = mcp.tool(6, "list_sources", json!({}))["sources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|source| source["label"] == json!("Pi"))
+        .count();
+    assert_eq!(source_count, 1);
+
+    fs::write(path, "stale bundled skill").unwrap();
+    let updated = mcp.tool(7, "install_bundled_skill", json!({ "integration": "pi" }));
+    assert_eq!(updated["source_added"], json!(false));
+    assert_eq!(updated["skills"][0]["status_before"], json!("outdated"));
+    assert_eq!(updated["skills"][0]["status_after"], json!("current"));
+    assert_eq!(fs::read_to_string(path).unwrap(), original);
+
+    let current_mtime = fs::metadata(path).unwrap().modified().unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(30));
+    let forced = mcp.tool(
+        8,
+        "install_bundled_skill",
+        json!({ "integration": "pi", "force": true }),
+    );
+    assert_eq!(forced["skills"][0]["status_before"], json!("current"));
+    assert_eq!(forced["skills"][0]["status_after"], json!("current"));
+    let forced_mtime = fs::metadata(path).unwrap().modified().unwrap();
+    assert_ne!(
+        forced_mtime, current_mtime,
+        "force should rewrite current files"
+    );
+
+    let unknown = mcp.tool_error(9, "install_bundled_skill", json!({ "integration": "nope" }));
+    assert!(unknown.contains("unknown integration"), "{unknown}");
+    let no_user_base = mcp.tool_error(
+        10,
+        "install_bundled_skill",
+        json!({ "integration": "github" }),
+    );
+    assert!(no_user_base.contains("no user-level"), "{no_user_base}");
+    let destination = mcp.tool_error(
+        11,
+        "install_bundled_skill",
+        json!({ "integration": "pi", "dest": home.join("elsewhere").display().to_string() }),
+    );
+    assert!(destination.contains("not accepted"), "{destination}");
+    let missing = mcp.tool_error(12, "install_bundled_skill", json!({}));
+    assert!(missing.contains("required"), "{missing}");
+
     assert!(mcp.close().status.success());
 }

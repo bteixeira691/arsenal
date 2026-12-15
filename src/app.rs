@@ -19,6 +19,8 @@ use crate::install;
 use crate::keys::{Action, Chord, Keymap, Resolution};
 use crate::lint;
 use crate::search::{self, SortMode};
+use crate::suggest;
+use crate::sync;
 use crate::transfer;
 
 const STATUS_TTL: Duration = Duration::from_secs(8);
@@ -53,6 +55,7 @@ pub enum Mode {
     History,
     Import,
     Bundled,
+    Picker,
 }
 
 impl Mode {
@@ -73,6 +76,7 @@ impl Mode {
             Mode::History => "HISTORY",
             Mode::Import => "IMPORT",
             Mode::Bundled => "BUNDLED",
+            Mode::Picker => "PICKER",
         }
     }
 }
@@ -232,7 +236,7 @@ impl SourcePicker {
             .sources
             .iter()
             .enumerate()
-            .filter(|(_, source)| source.kind == kind)
+            .filter(|(_, source)| source.kind == kind && cfg.source_visible(source))
             .map(|(index, _)| index)
             .collect();
         let preferred_pos = preferred.and_then(|path| {
@@ -354,6 +358,7 @@ pub struct InstallForm {
     pub url: TextInput,
     pub kind: Kind,
     pub picker: SourcePicker,
+    pub all_sources: bool,
     pub name: TextInput,
     pub focus: InstallField,
     pub error: Option<String>,
@@ -365,6 +370,7 @@ impl InstallForm {
             url: TextInput::default(),
             kind,
             picker: SourcePicker::default(),
+            all_sources: false,
             name: TextInput::default(),
             focus: InstallField::Url,
             error: None,
@@ -487,6 +493,7 @@ pub struct ImportForm {
     pub path: TextInput,
     pub kind: Kind,
     pub picker: SourcePicker,
+    pub all_sources: bool,
     pub conflict: transfer::Conflict,
     pub focus: ImportField,
     pub error: Option<String>,
@@ -498,6 +505,7 @@ impl ImportForm {
             path: TextInput::default(),
             kind,
             picker: SourcePicker::default(),
+            all_sources: false,
             conflict: transfer::Conflict::Skip,
             focus: ImportField::Path,
             error: None,
@@ -560,7 +568,7 @@ pub struct KeymapEditor {
 
 enum InstallMessage {
     Progress(install::Progress),
-    Done(Result<install::Installed, String>),
+    Done(Result<Vec<install::Installed>, String>),
 }
 
 pub struct InstallJob {
@@ -587,7 +595,10 @@ enum BackgroundResult {
         name: String,
         result: Result<PathBuf, String>,
     },
-    Import(Result<transfer::ImportReport, String>),
+    Import {
+        result: Result<transfer::ImportReport, String>,
+        destinations: usize,
+    },
     Restore {
         label: String,
         result: Result<history::Snapshot, String>,
@@ -613,6 +624,19 @@ pub struct DocumentEditor {
     pub textarea: TextArea<'static>,
     pub dirty: bool,
     pub fingerprint: u64,
+}
+
+#[derive(Clone, Debug)]
+pub struct PickerItem {
+    pub label: String,
+    pub path: PathBuf,
+}
+
+#[derive(Clone, Debug)]
+pub struct PickerState {
+    pub title: String,
+    pub items: Vec<PickerItem>,
+    pub selected: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -665,12 +689,14 @@ pub struct App {
     pub form: Option<Form>,
     pub install: Option<InstallForm>,
     last_install: Option<InstallForm>,
+    pending_install_dests: Vec<PathBuf>,
     pub install_job: Option<InstallJob>,
     pub background: Option<BackgroundJob>,
     pub saving: bool,
     pub source_form: Option<SourceForm>,
     pub import_form: Option<ImportForm>,
     pub bundled: Option<BundledState>,
+    pub picker: Option<PickerState>,
     pub lint_view: Option<LintState>,
     pub current_lint: Option<lint::Report>,
     pub history_view: Option<HistoryState>,
@@ -734,12 +760,14 @@ impl App {
             form: None,
             install: None,
             last_install: None,
+            pending_install_dests: Vec::new(),
             install_job: None,
             background: None,
             saving: false,
             source_form: None,
             import_form: None,
             bundled: None,
+            picker: None,
             lint_view: None,
             current_lint: None,
             history_view: None,
@@ -1078,6 +1106,9 @@ impl App {
             }
             KeyCode::Tab => form.focus = form.focus.next(),
             KeyCode::BackTab => form.focus = form.focus.prev(),
+            KeyCode::Char('a') | KeyCode::Char('A') if form.focus == ImportField::Source => {
+                form.all_sources = !form.all_sources;
+            }
             KeyCode::Left | KeyCode::Up if form.focus != ImportField::Path => {
                 form.cycle(&self.cfg, -1);
             }
@@ -1104,11 +1135,24 @@ impl App {
             self.import_form = Some(form);
             return;
         }
-        let Some(source) = form.source(&self.cfg).cloned() else {
-            form.error = Some("choose a destination".into());
+        let sources: Vec<Source> = if form.all_sources {
+            self.visible_sources(form.kind)
+        } else {
+            form.source(&self.cfg).cloned().into_iter().collect()
+        };
+        if sources.is_empty() {
+            form.error = Some(if form.all_sources {
+                format!(
+                    "No visible source configured for {}s. Add a [[sources]] entry with kind = \"{}\".",
+                    form.kind.plural(),
+                    form.kind.as_str()
+                )
+            } else {
+                "choose a destination".into()
+            });
             self.import_form = Some(form);
             return;
-        };
+        }
         if self.busy() {
             form.error = Some("another operation is still running".into());
             self.import_form = Some(form);
@@ -1116,6 +1160,7 @@ impl App {
         }
         let kind = form.kind;
         let conflict = form.conflict;
+        let destination_count = sources.len();
         let source_path = config::expand_path(&input);
         let display_path = source_path.display().to_string();
         let lint_cfg = self.cfg.lint.clone();
@@ -1124,10 +1169,10 @@ impl App {
         let trash = self.data_dir.clone();
         let (sender, receiver) = mpsc::channel();
         thread::spawn(move || {
-            let result = transfer::import_path(
+            let result = transfer::import_path_many(
                 &source_path,
                 kind,
-                &source,
+                &sources,
                 conflict,
                 false,
                 false,
@@ -1137,7 +1182,10 @@ impl App {
                 &trash,
             )
             .map_err(|error| format!("{error:#}"));
-            let _ = sender.send(BackgroundResult::Import(result));
+            let _ = sender.send(BackgroundResult::Import {
+                result,
+                destinations: destination_count,
+            });
         });
         self.mode = Mode::Normal;
         self.background = Some(BackgroundJob {
@@ -1145,11 +1193,28 @@ impl App {
             label: "importing".into(),
             started: Instant::now(),
         });
-        self.set_status(format!("Importing {display_path}"), Level::Info);
+        if destination_count > 1 {
+            self.set_status(
+                format!("Importing {display_path} → {destination_count} destinations"),
+                Level::Info,
+            );
+        } else {
+            self.set_status(format!("Importing {display_path}"), Level::Info);
+        }
     }
 
-    fn source_visible(&self, source: &Source, resolved: &Path) -> bool {
-        self.cfg.behavior.show_missing_sources || source.label.is_none() || resolved.is_dir()
+    fn source_visible(&self, source: &Source) -> bool {
+        self.cfg.source_visible(source)
+    }
+
+    /// Visible configured sources for one kind, preserving config order.
+    pub fn visible_sources(&self, kind: Kind) -> Vec<Source> {
+        self.cfg
+            .sources
+            .iter()
+            .filter(|source| source.kind == kind && self.source_visible(source))
+            .cloned()
+            .collect()
     }
 
     pub fn source_rows(&self) -> Vec<SourceRow> {
@@ -1162,7 +1227,7 @@ impl App {
         for (index, source) in self.cfg.sources.iter().enumerate() {
             let display = source.display();
             let resolved = source.resolved();
-            if !self.source_visible(source, &resolved) {
+            if !self.source_visible(source) {
                 continue;
             }
             let exists = resolved.is_dir();
@@ -1213,7 +1278,7 @@ impl App {
         self.cfg
             .sources
             .iter()
-            .filter(|source| self.source_visible(source, &source.resolved()))
+            .filter(|source| self.source_visible(source))
             .count()
     }
 
@@ -1433,6 +1498,205 @@ impl App {
             .unwrap_or(0)
     }
 
+    fn open_picker(&mut self, title: impl Into<String>, items: Vec<PickerItem>) {
+        self.picker = Some(PickerState {
+            title: title.into(),
+            items,
+            selected: 0,
+        });
+        self.mode = Mode::Picker;
+    }
+
+    fn on_picker(&mut self, key: KeyEvent) {
+        let Some(mut state) = self.picker.take() else {
+            self.mode = Mode::Normal;
+            return;
+        };
+        match key.code {
+            KeyCode::Esc => {
+                self.mode = Mode::Normal;
+                return;
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                state.selected = state.selected.saturating_sub(1);
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                if !state.items.is_empty() {
+                    state.selected = (state.selected + 1).min(state.items.len() - 1);
+                }
+            }
+            KeyCode::Enter => {
+                let path = state
+                    .items
+                    .get(state.selected)
+                    .map(|item| item.path.clone());
+                self.mode = Mode::Normal;
+                if let Some(path) = path {
+                    self.reveal_path(&path);
+                }
+                return;
+            }
+            _ => {}
+        }
+        self.picker = Some(state);
+    }
+
+    fn run_suggest(&mut self, prompt: &str) {
+        let prompt = prompt.trim();
+        if prompt.is_empty() {
+            self.set_status("Usage: :suggest <prompt>", Level::Error);
+            return;
+        }
+        let mut suggestions = suggest::rank(&self.assets, prompt, Some(Kind::Skill), 5);
+        if suggestions.len() < 10 {
+            let seen: Vec<usize> = suggestions.iter().map(|item| item.index).collect();
+            for suggestion in suggest::rank(&self.assets, prompt, None, 10) {
+                if suggestions.len() >= 10 {
+                    break;
+                }
+                if !seen.contains(&suggestion.index) {
+                    suggestions.push(suggestion);
+                }
+            }
+        }
+        if suggestions.is_empty() {
+            self.set_status(format!("No matching assets for `{prompt}`"), Level::Warning);
+            return;
+        }
+        let items: Vec<PickerItem> = suggestions
+            .iter()
+            .map(|suggestion| {
+                let asset = &self.assets[suggestion.index];
+                PickerItem {
+                    label: format!(
+                        "{:>5}  {:<24}  {}",
+                        suggestion.score,
+                        asset.name,
+                        asset.path.display()
+                    ),
+                    path: asset.path.clone(),
+                }
+            })
+            .collect();
+        self.open_picker(format!("Suggestions · {prompt}"), items);
+    }
+
+    fn run_duplicates(&mut self) {
+        match sync::find_duplicates(&self.assets, None) {
+            Ok(groups) => {
+                let mut items = Vec::new();
+                for (group_index, group) in groups.iter().enumerate() {
+                    for duplicate in &group.assets {
+                        items.push(PickerItem {
+                            label: format!(
+                                "group {} · {} · {} · {}",
+                                group_index + 1,
+                                duplicate.kind,
+                                duplicate.name,
+                                duplicate.path
+                            ),
+                            path: PathBuf::from(&duplicate.path),
+                        });
+                    }
+                }
+                if items.is_empty() {
+                    self.set_status("No duplicate assets", Level::Warning);
+                    return;
+                }
+                self.open_picker("Duplicate assets", items);
+            }
+            Err(error) => {
+                self.set_status(format!("Duplicate scan failed: {error:#}"), Level::Error)
+            }
+        }
+    }
+
+    fn run_sync(&mut self, query: &str) {
+        let query = query.trim();
+        let asset = if query.is_empty() {
+            match self.current().cloned() {
+                Some(asset) => asset,
+                None => {
+                    self.set_status("No asset selected to sync", Level::Warning);
+                    return;
+                }
+            }
+        } else {
+            let expanded = config::expand_path(query);
+            match self
+                .assets
+                .iter()
+                .find(|asset| {
+                    asset.name == query
+                        || asset.path.display().to_string() == query
+                        || asset.path == Path::new(query)
+                        || paths_equal(&asset.path, &expanded)
+                })
+                .cloned()
+            {
+                Some(asset) => asset,
+                None => {
+                    self.set_status(format!("No asset matching `{query}`"), Level::Error);
+                    return;
+                }
+            }
+        };
+        let source_root = config::expand_path(&asset.source);
+        let targets: Vec<Source> = self
+            .cfg
+            .sources
+            .iter()
+            .filter(|source| {
+                source.kind == asset.kind
+                    && self.source_visible(source)
+                    && source.path != asset.source
+                    && !paths_equal(&source.resolved(), &source_root)
+            })
+            .cloned()
+            .collect();
+        if targets.is_empty() {
+            self.set_status(
+                format!(
+                    "No other visible {} source to sync into",
+                    asset.kind.as_str()
+                ),
+                Level::Warning,
+            );
+            return;
+        }
+        let history_root = self.data_dir.join("history");
+        let result = sync::sync_asset(
+            &asset,
+            &targets,
+            transfer::Conflict::Skip,
+            false,
+            &self.cfg.lint,
+            &self.cfg.history,
+            &history_root,
+            &self.data_dir,
+        );
+        match result {
+            Ok(report) => {
+                let message = format!(
+                    "Sync {}: {} synced, {} skipped, {} failed",
+                    asset.name, report.synced, report.skipped, report.failed
+                );
+                let level = if report.failed > 0 {
+                    Level::Error
+                } else if report.synced > 0 {
+                    Level::Success
+                } else {
+                    Level::Warning
+                };
+                if report.synced > 0 {
+                    self.reload(true);
+                }
+                self.set_status(message, level);
+            }
+            Err(error) => self.set_status(format!("Sync failed: {error:#}"), Level::Error),
+        }
+    }
+
     fn open_install_form(&mut self, kind: Kind) {
         self.install = Some(InstallForm::new(&self.cfg, kind));
         self.mode = Mode::Install;
@@ -1484,6 +1748,7 @@ impl App {
             Mode::History => self.on_history(key),
             Mode::Import => self.on_import(key),
             Mode::Bundled => self.on_bundled(key),
+            Mode::Picker => self.on_picker(key),
         }
     }
 
@@ -1720,6 +1985,9 @@ impl App {
             }
             KeyCode::Tab => form.focus = form.focus.next(),
             KeyCode::BackTab => form.focus = form.focus.prev(),
+            KeyCode::Char('a') | KeyCode::Char('A') if form.focus == InstallField::Source => {
+                form.all_sources = !form.all_sources;
+            }
             KeyCode::Left | KeyCode::Up if form.focus.is_choice() => form.cycle(&self.cfg, -1),
             KeyCode::Right | KeyCode::Down if form.focus.is_choice() => form.cycle(&self.cfg, 1),
             _ => match form.focus {
@@ -1747,8 +2015,19 @@ impl App {
             self.install = Some(form);
             return;
         }
-        let Some(source) = form.source(&self.cfg).cloned() else {
-            form.error = Some(if form.picker.options.is_empty() {
+        let sources: Vec<Source> = if form.all_sources {
+            self.visible_sources(form.kind)
+        } else {
+            form.source(&self.cfg).cloned().into_iter().collect()
+        };
+        let Some(source) = sources.first().cloned() else {
+            form.error = Some(if form.all_sources {
+                format!(
+                    "No visible source configured for {}s. Add a [[sources]] entry with kind = \"{}\".",
+                    form.kind.plural(),
+                    form.kind.as_str()
+                )
+            } else if form.picker.options.is_empty() {
                 format!(
                     "No source configured for {}s. Add a [[sources]] entry with kind = \"{}\".",
                     form.kind.plural(),
@@ -1761,6 +2040,7 @@ impl App {
             self.install = Some(form);
             return;
         };
+        let destinations: Vec<PathBuf> = sources.iter().map(Source::resolved).collect();
         let name = form.name.value.trim();
         let request = install::Request {
             url,
@@ -1778,19 +2058,25 @@ impl App {
         };
         self.mode = Mode::Normal;
         self.last_install = Some(form);
+        self.pending_install_dests = destinations;
         self.set_status("Installing from git…", Level::Info);
         self.effects.push(Effect::Install(request));
     }
 
     pub fn start_install(&mut self, request: install::Request) {
         let target = request.url.clone();
+        let destinations = if self.pending_install_dests.is_empty() {
+            vec![request.dest.clone()]
+        } else {
+            std::mem::take(&mut self.pending_install_dests)
+        };
         let (sender, receiver) = mpsc::channel();
         let progress_sender = sender.clone();
         thread::spawn(move || {
             let mut report = move |progress| {
                 let _ = progress_sender.send(InstallMessage::Progress(progress));
             };
-            let result = install::install_with_progress(&request, &mut report)
+            let result = install::install_many_with_progress(&request, &destinations, &mut report)
                 .map_err(|error| format!("{error:#}"));
             let _ = sender.send(InstallMessage::Done(result));
         });
@@ -1817,7 +2103,7 @@ impl App {
         }
         if let Some(result) = finished {
             self.install_job = None;
-            self.after_install(result);
+            self.after_install_many(result);
         }
     }
 
@@ -1863,7 +2149,10 @@ impl App {
                 ),
                 Err(error) => self.set_status(format!("Export failed: {error}"), Level::Error),
             },
-            BackgroundResult::Import(result) => match result {
+            BackgroundResult::Import {
+                result,
+                destinations,
+            } => match result {
                 Ok(report) => {
                     self.reload(false);
                     let imported = report
@@ -1880,9 +2169,14 @@ impl App {
                     } else {
                         Level::Success
                     };
+                    let suffix = if destinations > 1 {
+                        format!(" ({destinations} destinations)")
+                    } else {
+                        String::new()
+                    };
                     self.set_status(
                         format!(
-                            "Import: {imported} imported, {} skipped, {} failed",
+                            "Import: {imported} imported, {} skipped, {} failed{suffix}",
                             report.skipped, report.failed
                         ),
                         level,
@@ -1911,23 +2205,40 @@ impl App {
         self.background.is_some() || self.install_job.is_some()
     }
 
+    #[cfg(test)]
     pub fn after_install(&mut self, outcome: Result<install::Installed, String>) {
+        self.after_install_many(outcome.map(|done| vec![done]));
+    }
+
+    fn after_install_many(&mut self, outcome: Result<Vec<install::Installed>, String>) {
         match outcome {
-            Ok(done) => {
+            Ok(installed) => {
+                let Some(done) = installed.first() else {
+                    self.set_status("Install failed: no assets were installed", Level::Error);
+                    return;
+                };
                 self.last_install = None;
                 self.mode = Mode::Normal;
                 self.reload(false);
                 self.reveal_path(&done.path);
-                self.set_status(
+                let message = if installed.len() > 1 {
+                    format!(
+                        "Installed {} `{}` ({} file(s)) → {} destinations",
+                        done.kind.as_str(),
+                        done.name,
+                        done.files,
+                        installed.len()
+                    )
+                } else {
                     format!(
                         "Installed {} `{}` ({} file(s)) → {}",
                         done.kind.as_str(),
                         done.name,
                         done.files,
                         done.path.display()
-                    ),
-                    Level::Success,
-                );
+                    )
+                };
+                self.set_status(message, Level::Success);
             }
             Err(error) => {
                 self.set_status(format!("Install failed: {error}"), Level::Error);
@@ -2699,6 +3010,9 @@ impl App {
             "history" | "versions" => self.run_action(Action::History),
             "export" | "x" => self.run_action(Action::Export),
             "bundled" | "bootstrap" => self.open_bundled(),
+            "suggest" => self.run_suggest(&line[command.len()..]),
+            "duplicates" => self.run_duplicates(),
+            "sync" => self.run_sync(&line[command.len()..]),
             "import" => {
                 self.run_action(Action::Import);
                 if let Some(path) = argument
@@ -3636,5 +3950,326 @@ mod tests {
         assert_eq!(app.mode, Mode::Normal);
         assert!(!path.exists());
         assert!(app.assets.is_empty());
+    }
+
+    fn wait_for_background(app: &mut App) {
+        for _ in 0..1000 {
+            app.tick();
+            if app.background.is_none() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        panic!("background job did not finish");
+    }
+
+    #[test]
+    fn source_picker_hides_missing_labeled_sources() {
+        let dir = tempfile::tempdir().unwrap();
+        let existing = dir.path().join("existing");
+        fs::create_dir_all(&existing).unwrap();
+        let mut hidden = Source::new(
+            Kind::Skill,
+            dir.path().join("missing").to_string_lossy().into_owned(),
+        );
+        hidden.label = Some("Claude Code".into());
+        let mut cfg = Config {
+            sources: vec![
+                hidden,
+                Source::new(Kind::Skill, existing.to_string_lossy().into_owned()),
+            ],
+            ..Config::default()
+        };
+
+        let mut picker = SourcePicker::default();
+        picker.rebuild(&cfg, Kind::Skill, None);
+        assert_eq!(picker.options.len(), 1);
+        assert_eq!(
+            cfg.sources[picker.options[0]].path,
+            existing.to_string_lossy()
+        );
+        assert_eq!(Form::new(&cfg, Kind::Skill).picker.options.len(), 1);
+        assert_eq!(InstallForm::new(&cfg, Kind::Skill).picker.options.len(), 1);
+        assert_eq!(ImportForm::new(&cfg, Kind::Skill).picker.options.len(), 1);
+
+        cfg.behavior.show_missing_sources = true;
+        picker.rebuild(&cfg, Kind::Skill, None);
+        assert_eq!(picker.options.len(), 2);
+    }
+
+    #[test]
+    fn install_form_all_sources_gathers_visible_destinations() {
+        let dir = tempfile::tempdir().unwrap();
+        let root_a = dir.path().join("skills-a");
+        let root_b = dir.path().join("skills-b");
+        fs::create_dir_all(&root_a).unwrap();
+        fs::create_dir_all(&root_b).unwrap();
+        let mut hidden = Source::new(
+            Kind::Skill,
+            dir.path().join("missing").to_string_lossy().into_owned(),
+        );
+        hidden.label = Some("Hidden".into());
+        let cfg = Config {
+            sources: vec![
+                Source::new(Kind::Skill, root_a.to_string_lossy().into_owned()),
+                Source::new(Kind::Skill, root_b.to_string_lossy().into_owned()),
+                hidden,
+            ],
+            ..Config::default()
+        };
+        let mut app = App::new(
+            cfg,
+            dir.path().join("config.toml"),
+            Vec::new(),
+            String::new(),
+        );
+        app.on_key(key(KeyCode::Char('i')));
+        assert_eq!(app.mode, Mode::Install);
+        type_text(&mut app, "owner/repo");
+        app.on_key(key(KeyCode::Tab));
+        app.on_key(key(KeyCode::Tab));
+        assert_eq!(app.install.as_ref().unwrap().focus, InstallField::Source);
+
+        app.on_key(key(KeyCode::Char('a')));
+        assert!(app.install.as_ref().unwrap().all_sources);
+        app.on_key(key(KeyCode::Char('A')));
+        assert!(!app.install.as_ref().unwrap().all_sources);
+        app.on_key(key(KeyCode::Char('a')));
+        assert!(app.install.as_ref().unwrap().all_sources);
+        assert_eq!(
+            app.visible_sources(Kind::Skill)
+                .iter()
+                .map(|source| source.path.clone())
+                .collect::<Vec<_>>(),
+            vec![
+                root_a.to_string_lossy().into_owned(),
+                root_b.to_string_lossy().into_owned()
+            ]
+        );
+
+        app.on_key(key(KeyCode::Enter));
+        assert_eq!(app.mode, Mode::Normal);
+        match app.take_effect() {
+            Some(Effect::Install(request)) => assert_eq!(request.dest, root_a),
+            other => panic!("expected install effect, got {other:?}"),
+        }
+        assert_eq!(app.pending_install_dests, vec![root_a, root_b]);
+    }
+
+    #[test]
+    fn import_form_all_sources_imports_to_each_visible_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let root_a = dir.path().join("skills-a");
+        let root_b = dir.path().join("skills-b");
+        fs::create_dir_all(&root_a).unwrap();
+        fs::create_dir_all(&root_b).unwrap();
+        let incoming = dir.path().join("incoming").join("fresh");
+        fs::create_dir_all(&incoming).unwrap();
+        fs::write(
+            incoming.join("SKILL.md"),
+            "---\nname: fresh\ndescription: Fresh imported skill\n---\n\nUse fresh carefully.\n",
+        )
+        .unwrap();
+        let hidden_missing = dir.path().join("missing");
+        let mut hidden = Source::new(Kind::Skill, hidden_missing.to_string_lossy().into_owned());
+        hidden.label = Some("Hidden".into());
+        let cfg = Config {
+            sources: vec![
+                Source::new(Kind::Skill, root_a.to_string_lossy().into_owned()),
+                Source::new(Kind::Skill, root_b.to_string_lossy().into_owned()),
+                hidden,
+            ],
+            ..Config::default()
+        };
+        let mut app = App::new(
+            cfg,
+            dir.path().join("config.toml"),
+            Vec::new(),
+            String::new(),
+        );
+        app.data_dir = dir.path().join("data");
+        app.run_command(&format!("import {}", incoming.display()));
+        assert_eq!(app.mode, Mode::Import);
+        app.on_key(key(KeyCode::Tab));
+        assert_eq!(app.import_form.as_ref().unwrap().focus, ImportField::Source);
+        app.on_key(key(KeyCode::Char('a')));
+        assert!(app.import_form.as_ref().unwrap().all_sources);
+        app.on_key(key(KeyCode::Char('A')));
+        assert!(!app.import_form.as_ref().unwrap().all_sources);
+        app.on_key(key(KeyCode::Char('a')));
+        assert!(app.import_form.as_ref().unwrap().all_sources);
+        app.on_key(key(KeyCode::Enter));
+        assert_eq!(app.mode, Mode::Normal);
+        wait_for_background(&mut app);
+
+        assert!(root_a.join("fresh").join("SKILL.md").is_file());
+        assert!(root_b.join("fresh").join("SKILL.md").is_file());
+        assert!(!hidden_missing.join("fresh").exists());
+        let status = app.status.as_ref().unwrap();
+        assert!(status.text.contains("2 imported"), "{}", status.text);
+        assert!(status.text.contains("2 destinations"), "{}", status.text);
+    }
+
+    #[test]
+    fn suggest_command_opens_picker_and_enter_reveals_asset() {
+        let dir = tempfile::tempdir().unwrap();
+        let skill = dir.path().join("skills").join("deploy");
+        fs::create_dir_all(&skill).unwrap();
+        let path = skill.join("SKILL.md");
+        fs::write(
+            &path,
+            "---\nname: deploy\ndescription: Deploy production services safely\n---\n",
+        )
+        .unwrap();
+        let mut app = app_with_sources(dir.path());
+        app.query = "no-such-asset".into();
+        app.recompute();
+        assert!(app.filtered.is_empty());
+
+        app.run_command("suggest deploy production services");
+        assert_eq!(app.mode, Mode::Picker);
+        let picker = app.picker.as_ref().unwrap();
+        assert!(!picker.items.is_empty());
+        assert_eq!(picker.items[picker.selected].path, path);
+        assert!(picker.items[0].label.contains("deploy"));
+        assert!(picker.items[0].label.contains(&path.display().to_string()));
+        app.on_key(key(KeyCode::Down));
+        app.on_key(key(KeyCode::Up));
+        app.on_key(key(KeyCode::Esc));
+        assert_eq!(app.mode, Mode::Normal);
+        assert!(app.picker.is_none());
+
+        app.run_command("suggest deploy production services");
+        app.on_key(key(KeyCode::Enter));
+        assert_eq!(app.mode, Mode::Normal);
+        assert!(app.picker.is_none());
+        assert!(app.query.is_empty());
+        assert_eq!(app.current().unwrap().path, path);
+    }
+
+    #[test]
+    fn duplicates_command_opens_picker_and_reports_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut empty = app_with_sources(dir.path());
+        empty.run_command("duplicates");
+        assert_eq!(empty.mode, Mode::Normal);
+        assert!(empty.picker.is_none());
+        assert!(empty.status.as_ref().unwrap().text.contains("No duplicate"));
+
+        let root_a = dir.path().join("agents-a");
+        let root_b = dir.path().join("agents-b");
+        fs::create_dir_all(&root_a).unwrap();
+        fs::create_dir_all(&root_b).unwrap();
+        let content = "---\nname: dup\ndescription: Duplicate agent\n---\n";
+        let path_a = root_a.join("dup.md");
+        let path_b = root_b.join("dup.md");
+        fs::write(&path_a, content).unwrap();
+        fs::write(&path_b, content).unwrap();
+        let cfg = Config {
+            sources: vec![
+                Source::new(Kind::Agent, root_a.to_string_lossy().into_owned()),
+                Source::new(Kind::Agent, root_b.to_string_lossy().into_owned()),
+            ],
+            ..Config::default()
+        };
+        let mut app = App::new(
+            cfg,
+            dir.path().join("config.toml"),
+            Vec::new(),
+            String::new(),
+        );
+        app.run_command("duplicates");
+        assert_eq!(app.mode, Mode::Picker);
+        let picker = app.picker.as_ref().unwrap();
+        assert_eq!(picker.items.len(), 2);
+        assert!(
+            picker
+                .items
+                .iter()
+                .any(|item| item.label.contains("group 1"))
+        );
+        assert!(picker.items.iter().any(|item| item.label.contains("agent")));
+        assert!(picker.items.iter().any(|item| item.label.contains("dup")));
+        assert!(
+            picker
+                .items
+                .iter()
+                .any(|item| { item.label.contains(&path_a.display().to_string()) })
+        );
+        assert!(
+            picker
+                .items
+                .iter()
+                .any(|item| { item.label.contains(&path_b.display().to_string()) })
+        );
+        let expected = picker.items[picker.selected].path.clone();
+        app.on_key(key(KeyCode::Enter));
+        assert_eq!(app.mode, Mode::Normal);
+        assert!(app.picker.is_none());
+        assert_eq!(app.current().unwrap().path, expected);
+    }
+
+    #[test]
+    fn sync_command_copies_skill_to_other_visible_roots_and_skips_same_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let root_a = dir.path().join("skills-a");
+        let root_b = dir.path().join("skills-b");
+        let root_c = dir.path().join("skills-c");
+        fs::create_dir_all(&root_b).unwrap();
+        fs::create_dir_all(&root_c).unwrap();
+        let skill_content =
+            "---\nname: deploy\ndescription: Deploy skill\n---\n\nDeploy the service.\n";
+        for root in [&root_a, &root_c] {
+            let dir = root.join("deploy");
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("SKILL.md"), skill_content).unwrap();
+        }
+        let hidden_missing = dir.path().join("missing");
+        let mut hidden = Source::new(Kind::Skill, hidden_missing.to_string_lossy().into_owned());
+        hidden.label = Some("Hidden".into());
+        let cfg = Config {
+            sources: vec![
+                Source::new(Kind::Skill, root_a.to_string_lossy().into_owned()),
+                Source::new(Kind::Skill, root_b.to_string_lossy().into_owned()),
+                Source::new(Kind::Skill, root_c.to_string_lossy().into_owned()),
+                hidden,
+            ],
+            ..Config::default()
+        };
+        let mut app = App::new(
+            cfg,
+            dir.path().join("config.toml"),
+            Vec::new(),
+            String::new(),
+        );
+        app.data_dir = dir.path().join("data");
+        let source_path = root_a.join("deploy").join("SKILL.md");
+        app.reveal_path(&source_path);
+        assert_eq!(app.current().unwrap().path, source_path);
+
+        app.run_command("sync");
+        let status = app.status.as_ref().unwrap();
+        assert!(status.text.contains("1 synced"), "{}", status.text);
+        assert!(status.text.contains("1 skipped"), "{}", status.text);
+        assert!(status.text.contains("0 failed"), "{}", status.text);
+        assert!(root_b.join("deploy").join("SKILL.md").is_file());
+        assert!(source_path.is_file());
+        assert!(!hidden_missing.join("deploy").exists());
+
+        app.run_command("sync does-not-exist");
+        let status = app.status.as_ref().unwrap();
+        assert_eq!(status.level, Level::Error);
+        assert!(status.text.contains("No asset matching"));
+    }
+
+    #[test]
+    fn suggest_reports_no_matches() {
+        let dir = tempfile::tempdir().unwrap();
+        create_skill(&dir.path().join("skills").join("deploy"), "deploy");
+        let mut app = app_with_sources(dir.path());
+        app.run_command("suggest zzzzzzz");
+        assert_eq!(app.mode, Mode::Normal);
+        assert!(app.picker.is_none());
+        assert!(app.status.as_ref().unwrap().text.contains("No matching"));
     }
 }

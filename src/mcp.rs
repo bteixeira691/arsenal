@@ -220,7 +220,8 @@ impl Server {
                  install_asset, and delete_asset to change them. lint_asset validates an asset; list_versions, \
                  diff_version, and restore_version operate on snapshots; export_asset and import_asset move bundles; \
                  suggest_skills ranks assets for a prompt; list_duplicates finds identical assets and sync_asset copies \
-                 one into other configured roots; test_asset and list_test_runs record model telemetry. Writes are \
+                 one into other configured roots; install_bundled_skill installs Arsenal's bundled skills into a \
+                 documented integration root and configures it as a source; test_asset and list_test_runs record model telemetry. Writes are \
                  restricted to configured sources; deletes move assets to the trash unless purge is true. Configuration: {}",
                 self.config_path.display()
             )
@@ -258,6 +259,7 @@ impl Server {
             "suggest_skills" => self.suggest_skills(&arguments),
             "list_duplicates" => self.list_duplicates(&arguments),
             "sync_asset" => self.sync_asset(&arguments),
+            "install_bundled_skill" => self.install_bundled_skill(&arguments),
             "list_sources" => self.list_sources(),
             "server_health" => Ok(health_value(&self.cfg, &self.config_path).0),
             _ => return Err(RpcError::invalid_params(format!("Unknown tool: {name}"))),
@@ -774,6 +776,84 @@ impl Server {
         serde_json::to_value(report).map_err(|error| ToolError::Failed(error.to_string()))
     }
 
+    fn install_bundled_skill(&mut self, args: &Value) -> ToolResult {
+        if ["dest", "path"]
+            .iter()
+            .any(|key| !matches!(args.get(*key), None | Some(Value::Null)))
+        {
+            return Err(ToolError::invalid(
+                "install_bundled_skill chooses the root from `integration`; `dest` and `path` are not accepted",
+            ));
+        }
+        let id = required_str(args, "integration")?;
+        let force = optional_bool(args, "force")?.unwrap_or(false);
+        let integration = integrations::find(&id).ok_or_else(|| {
+            ToolError::invalid(format!(
+                "unknown integration `{id}` ({})",
+                integrations::ids()
+            ))
+        })?;
+        let directory = integration.dir_for(Kind::Skill).ok_or_else(|| {
+            ToolError::invalid(format!(
+                "integration {} does not support {} ({})",
+                integration.name,
+                Kind::Skill.plural(),
+                integrations::ids()
+            ))
+        })?;
+        let base = integration.user_bases.first().ok_or_else(|| {
+            ToolError::invalid(format!(
+                "integration {} has no user-level {} root",
+                integration.name,
+                Kind::Skill.plural()
+            ))
+        })?;
+        let mut source = Source::new(Kind::Skill, format!("{base}/{directory}"));
+        source.label = Some(integration.name.to_string());
+        let root = source.resolved();
+        let source_added = config::add_source(&self.config_path, &source).map_err(|error| {
+            ToolError::Failed(format!("adding source {}: {error}", source.path))
+        })?;
+        let resolved = canonical(&source.resolved());
+        if !self.cfg.sources.iter().any(|existing| {
+            existing.kind == source.kind && canonical(&existing.resolved()) == resolved
+        }) {
+            self.cfg.sources.push(source.clone());
+        }
+
+        let mut skills = Vec::new();
+        for skill in bundled::SKILLS {
+            let status_before = bundled::destination_status(&root, skill);
+            let expected = root.join(skill.name).join("SKILL.md");
+            let path = if status_before == bundled::BundledStatus::Current && !force {
+                expected
+            } else {
+                let overwrite = force || status_before != bundled::BundledStatus::Current;
+                bundled::install(skill, &root, overwrite).map_err(|error| {
+                    ToolError::Failed(format!(
+                        "installing bundled skill `{}` into {}: {error:#}",
+                        skill.name,
+                        root.display()
+                    ))
+                })?
+            };
+            let status_after = bundled::destination_status(&root, skill);
+            skills.push(json!({
+                "name": skill.name,
+                "path": path.display().to_string(),
+                "status_before": status_before.as_str(),
+                "status_after": status_after.as_str()
+            }));
+        }
+
+        Ok(json!({
+            "integration": integration.name,
+            "root": source.path,
+            "source_added": source_added,
+            "skills": skills
+        }))
+    }
+
     fn sync_targets(
         &self,
         kind: Kind,
@@ -832,6 +912,7 @@ impl Server {
             .cfg
             .sources
             .iter()
+            .filter(|source| self.cfg.source_visible(source))
             .map(|source| {
                 json!({
                     "kind": source.kind.as_str(),
@@ -1204,6 +1285,7 @@ fn health_value(cfg: &Config, config_path: &Path) -> (Value, bool) {
     let sources: Vec<Value> = cfg
         .sources
         .iter()
+        .filter(|source| cfg.source_visible(source))
         .map(|source| {
             json!({
                 "kind": source.kind.as_str(),
@@ -1250,7 +1332,7 @@ fn health_value(cfg: &Config, config_path: &Path) -> (Value, bool) {
         "protocol": LATEST_PROTOCOL,
         "config": config_path.display().to_string(),
         "sources_active": report.active_sources,
-        "sources_total": cfg.sources.len(),
+        "sources_total": sources.len(),
         "sources": sources,
         "asset_total": report.assets.len(),
         "assets": {
@@ -1720,6 +1802,31 @@ fn tools() -> Vec<Value> {
                 "additionalProperties": false
             },
             "annotations": { "destructiveHint": true, "idempotentHint": false }
+        }),
+        json!({
+            "name": "install_bundled_skill",
+            "title": "Install bundled skill",
+            "description": "Install or update Arsenal's bundled skills in a documented integration's user-level skills root. The root is added as a configured skill source. Current files are skipped unless force is true.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "integration": {
+                        "type": "string",
+                        "description": format!(
+                            "Integration id or name ({}); resolves its documented user-level skills root",
+                            integrations::ids()
+                        )
+                    },
+                    "force": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Reinstall bundled skills even when they are already current"
+                    }
+                },
+                "required": ["integration"],
+                "additionalProperties": false
+            },
+            "annotations": { "destructiveHint": true, "idempotentHint": true }
         }),
         json!({
             "name": "list_sources",

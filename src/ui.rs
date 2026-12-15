@@ -151,6 +151,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         Mode::History => history_modal(f, area, app, &theme),
         Mode::Import => import_modal(f, area, app, &theme),
         Mode::Bundled => bundled_modal(f, area, app, &theme),
+        Mode::Picker => picker_modal(f, area, app, &theme),
         _ => {}
     }
     if app.mode == Mode::Edit && app.discard_prompt {
@@ -1136,7 +1137,7 @@ fn status_bar(f: &mut Frame, area: Rect, app: &App, theme: &ResolvedTheme) {
         }
         Mode::Install => {
             spans.push(Span::styled(
-                " tab next · ←/→ change · enter install · esc cancel",
+                " tab next · ←/→ change · a all sources · enter install · esc cancel",
                 Style::new().fg(theme.muted),
             ));
         }
@@ -1178,13 +1179,19 @@ fn status_bar(f: &mut Frame, area: Rect, app: &App, theme: &ResolvedTheme) {
         }
         Mode::Import => {
             spans.push(Span::styled(
-                " tab next · ←/→ change · enter import · esc cancel",
+                " tab next · ←/→ change · a all sources · enter import · esc cancel",
                 Style::new().fg(theme.muted),
             ));
         }
         Mode::Bundled => {
             spans.push(Span::styled(
                 " j/k select · enter install · f replace · esc skip",
+                Style::new().fg(theme.muted),
+            ));
+        }
+        Mode::Picker => {
+            spans.push(Span::styled(
+                " j/k select · enter reveal · esc close",
                 Style::new().fg(theme.muted),
             ));
         }
@@ -1487,7 +1494,15 @@ fn install_modal(f: &mut Frame, area: Rect, app: &App, theme: &ResolvedTheme) {
     }
     lines.push(Line::from(kind_spans));
 
-    let source_value = if form.picker.pos.is_some() {
+    let source_value = if form.all_sources {
+        let count = app
+            .cfg
+            .sources
+            .iter()
+            .filter(|source| source.kind == form.kind && app.cfg.source_visible(source))
+            .count();
+        format!("all matching sources ({count})")
+    } else if form.picker.pos.is_some() {
         form.source(&app.cfg)
             .map(|source| source.display())
             .unwrap_or_else(|| "— no source configured for this kind —".to_string())
@@ -1994,6 +2009,9 @@ fn help_modal(f: &mut Frame, area: Rect, app: &mut App, theme: &ResolvedTheme) {
         ":content <on|off>  include document bodies in search",
         ":edit  :delete  :yank  :reveal  :rescan  :config  :warnings  :quit",
         ":inline            edit the selected document in-app",
+        ":suggest <prompt>  rank matching assets for a prompt",
+        ":duplicates        list duplicate asset groups",
+        ":sync [asset]      copy an asset into its other visible roots",
     ] {
         lines.push(Line::from(Span::styled(
             format!("   {command}"),
@@ -2217,10 +2235,19 @@ fn import_modal(f: &mut Frame, area: Rect, app: &App, theme: &ResolvedTheme) {
     lines.push(Line::from(kind_spans));
 
     let mut source_spans = vec![Span::styled(format!("{:<10}", "source"), label)];
-    let source_text = form
-        .source(&app.cfg)
-        .map(|source| source.display())
-        .unwrap_or_else(|| "no destination".into());
+    let source_text = if form.all_sources {
+        let count = app
+            .cfg
+            .sources
+            .iter()
+            .filter(|source| source.kind == form.kind && app.cfg.source_visible(source))
+            .count();
+        format!("all matching sources ({count})")
+    } else {
+        form.source(&app.cfg)
+            .map(|source| source.display())
+            .unwrap_or_else(|| "no destination".into())
+    };
     source_spans.push(Span::styled(
         if form.focus == crate::app::ImportField::Source {
             format!("‹ {source_text} ›")
@@ -2272,6 +2299,58 @@ fn import_modal(f: &mut Frame, area: Rect, app: &App, theme: &ResolvedTheme) {
     f.render_widget(Paragraph::new(Text::from(lines)), inner);
 }
 
+fn picker_modal(f: &mut Frame, area: Rect, app: &App, theme: &ResolvedTheme) {
+    let Some(state) = &app.picker else {
+        return;
+    };
+    let width = (area.width.saturating_sub(4)).min(100);
+    let height = (state.items.len().max(1) as u16 + 5).min(area.height.saturating_sub(2));
+    let rect = centered(area, width, height);
+    f.render_widget(Clear, rect);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::new().fg(theme.accent))
+        .title(Span::styled(
+            format!(" {} ", state.title),
+            Style::new().fg(theme.accent).add_modifier(Modifier::BOLD),
+        ));
+    let inner = block.inner(rect);
+    f.render_widget(block, rect);
+
+    let visible = inner.height.saturating_sub(2).max(1) as usize;
+    let start = state
+        .selected
+        .saturating_sub(visible / 2)
+        .min(state.items.len().saturating_sub(visible));
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    for (offset, item) in state.items.iter().enumerate().skip(start).take(visible) {
+        let index = start + offset;
+        let selected = index == state.selected;
+        let marker = if selected { "› " } else { "  " };
+        let style = if selected {
+            Style::new().fg(theme.accent).add_modifier(Modifier::BOLD)
+        } else {
+            Style::new().fg(Color::Reset)
+        };
+        lines.push(Line::from(Span::styled(
+            truncate_width(&format!("{marker}{}", item.label), inner.width as usize),
+            style,
+        )));
+    }
+    if state.items.is_empty() {
+        lines.push(Line::from(Span::styled(
+            "  no items",
+            Style::new().fg(theme.muted),
+        )));
+    }
+    lines.push(Line::from(Span::styled(
+        "j/k select · enter reveal · esc close",
+        Style::new().fg(theme.muted),
+    )));
+    f.render_widget(Paragraph::new(Text::from(lines)), inner);
+}
+
 fn centered(area: Rect, width: u16, height: u16) -> Rect {
     let width = width.min(area.width);
     let height = height.min(area.height);
@@ -2311,5 +2390,232 @@ fn compact_path(path: &std::path::Path) -> String {
         format!("~{}", &text[home.len()..])
     } else {
         text
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::path::{Path, PathBuf};
+
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
+    use super::*;
+    use crate::app::{App, BundledState, Mode};
+    use crate::bundled::{self, BundledStatus, Destination, SKILLS};
+    use crate::config::{Config, Source};
+
+    fn test_app(root: &Path, sources: Vec<Source>) -> App {
+        let cfg = Config {
+            sources,
+            ..Config::default()
+        };
+        App::new(cfg, root.join("config.toml"), Vec::new(), String::new())
+    }
+
+    fn key(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    fn render(app: &mut App, width: u16, height: u16) -> String {
+        let backend = TestBackend::new(width, height);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|frame| draw(frame, app)).unwrap();
+        let buffer = terminal.backend().buffer();
+        let width = buffer.area.width as usize;
+        buffer
+            .content()
+            .chunks(width)
+            .map(|row| {
+                row.iter()
+                    .map(|cell| cell.symbol())
+                    .collect::<String>()
+                    .trim_end()
+                    .to_string()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn skill_source(root: &Path) -> Source {
+        Source::new(Kind::Skill, root.to_string_lossy().into_owned())
+    }
+
+    fn agent_source(root: &Path) -> Source {
+        Source::new(Kind::Agent, root.to_string_lossy().into_owned())
+    }
+
+    #[test]
+    fn suggest_and_duplicates_render_picker_states() {
+        let dir = tempfile::tempdir().unwrap();
+        let skills = dir.path().join("skills");
+        fs::create_dir_all(skills.join("deploy")).unwrap();
+        fs::write(
+            skills.join("deploy/SKILL.md"),
+            "---\nname: deploy\ndescription: Deploy production services safely\n---\n",
+        )
+        .unwrap();
+        let mut app = test_app(dir.path(), vec![skill_source(&skills)]);
+
+        app.run_command("suggest deploy production services");
+        assert_eq!(app.mode, Mode::Picker);
+        let screen = render(&mut app, 100, 30);
+        assert!(screen.contains("Suggestions · deploy"), "{screen}");
+        assert!(screen.contains("deploy"), "{screen}");
+        assert!(
+            screen.contains("j/k select · enter reveal · esc close"),
+            "{screen}"
+        );
+
+        app.on_key(key(KeyCode::Esc));
+        app.run_command("duplicates");
+        assert_eq!(app.mode, Mode::Normal);
+        let screen = render(&mut app, 100, 30);
+        assert!(screen.contains("No duplicate assets"), "{screen}");
+
+        let agents_a = dir.path().join("agents-a");
+        let agents_b = dir.path().join("agents-b");
+        fs::create_dir_all(&agents_a).unwrap();
+        fs::create_dir_all(&agents_b).unwrap();
+        let content = "---\nname: dup\ndescription: Duplicate agent\n---\n";
+        fs::write(agents_a.join("dup.md"), content).unwrap();
+        fs::write(agents_b.join("dup.md"), content).unwrap();
+        let mut dup_app = test_app(
+            dir.path(),
+            vec![agent_source(&agents_a), agent_source(&agents_b)],
+        );
+
+        dup_app.run_command("duplicates");
+        assert_eq!(dup_app.mode, Mode::Picker);
+        let screen = render(&mut dup_app, 100, 40);
+        assert!(screen.contains("Duplicate assets"), "{screen}");
+        assert!(screen.contains("group 1"), "{screen}");
+        assert!(screen.contains("agent"), "{screen}");
+        assert!(screen.contains("dup"), "{screen}");
+    }
+
+    #[test]
+    fn install_and_import_forms_render_all_matching_sources() {
+        let dir = tempfile::tempdir().unwrap();
+        let root_a = dir.path().join("skills-a");
+        let root_b = dir.path().join("skills-b");
+        fs::create_dir_all(&root_a).unwrap();
+        fs::create_dir_all(&root_b).unwrap();
+        let mut app = test_app(
+            dir.path(),
+            vec![skill_source(&root_a), skill_source(&root_b)],
+        );
+
+        app.run_command("install");
+        assert_eq!(app.mode, Mode::Install);
+        app.on_key(key(KeyCode::Tab));
+        app.on_key(key(KeyCode::Tab));
+        app.on_key(key(KeyCode::Char('a')));
+        let screen = render(&mut app, 100, 30);
+        assert!(screen.contains("Install from git"), "{screen}");
+        assert!(screen.contains("all matching sources (2)"), "{screen}");
+
+        app.on_key(key(KeyCode::Esc));
+        app.run_command("import");
+        assert_eq!(app.mode, Mode::Import);
+        app.on_key(key(KeyCode::Tab));
+        app.on_key(key(KeyCode::Tab));
+        app.on_key(key(KeyCode::Char('a')));
+        let screen = render(&mut app, 100, 30);
+        assert!(screen.contains("Import"), "{screen}");
+        assert!(screen.contains("all matching sources (2)"), "{screen}");
+    }
+
+    #[test]
+    fn bundled_modal_renders_status_badges_and_hint() {
+        let dir = tempfile::tempdir().unwrap();
+        let current = dir.path().join("current-skills");
+        let outdated = dir.path().join("outdated-skills");
+        let missing = dir.path().join("missing-skills");
+        fs::create_dir_all(current.join(SKILLS[0].name)).unwrap();
+        fs::write(
+            current.join(SKILLS[0].name).join("SKILL.md"),
+            SKILLS[0].content,
+        )
+        .unwrap();
+        fs::create_dir_all(outdated.join(SKILLS[0].name)).unwrap();
+        fs::write(
+            outdated.join(SKILLS[0].name).join("SKILL.md"),
+            "old content",
+        )
+        .unwrap();
+
+        let destination = |integration: &'static str, root: &str, path: PathBuf| Destination {
+            integration,
+            root: root.to_string(),
+            exists: path.is_dir(),
+            status: bundled::destination_status(&path, &SKILLS[0]),
+            path,
+        };
+        let destinations = vec![
+            destination("current-agent", "~/.current/skills", current),
+            destination("outdated-agent", "~/.outdated/skills", outdated),
+            destination("missing-agent", "~/.missing/skills", missing),
+        ];
+        assert_eq!(destinations[0].status, BundledStatus::Current);
+        assert_eq!(destinations[1].status, BundledStatus::Outdated);
+        assert_eq!(destinations[2].status, BundledStatus::Missing);
+
+        let mut app = test_app(dir.path(), Vec::new());
+        app.bundled = Some(BundledState {
+            destinations,
+            selected: 0,
+            error: None,
+        });
+        app.mode = Mode::Bundled;
+        let screen = render(&mut app, 100, 30);
+        assert!(screen.contains("Install bundled skill"), "{screen}");
+        assert!(
+            screen.contains("Choose an integration for discovery-skills:"),
+            "{screen}"
+        );
+        assert!(
+            screen.contains("enter installs/updates · f forces reinstall · esc closes"),
+            "{screen}"
+        );
+        for (name, status) in [
+            ("current-agent", "current"),
+            ("outdated-agent", "outdated"),
+            ("missing-agent", "missing"),
+        ] {
+            let line = screen
+                .lines()
+                .find(|line| line.contains(name))
+                .unwrap_or_else(|| panic!("missing row for {name} in:\n{screen}"));
+            assert!(line.contains(status), "expected {status} in `{line}`");
+        }
+    }
+
+    #[test]
+    fn sources_view_respects_show_missing_sources() {
+        let dir = tempfile::tempdir().unwrap();
+        let existing = dir.path().join("visible-root");
+        let missing = dir.path().join("missing-integration-root");
+        fs::create_dir_all(&existing).unwrap();
+        let mut visible_source = skill_source(&existing);
+        visible_source.label = Some("Visible Integration".into());
+        let mut hidden_source = skill_source(&missing);
+        hidden_source.label = Some("Hidden Integration".into());
+        let mut app = test_app(dir.path(), vec![visible_source, hidden_source]);
+        app.show_preview = false;
+
+        app.run_command("sources");
+        assert_eq!(app.view, View::Sources);
+        let screen = render(&mut app, 100, 30);
+        assert!(screen.contains("Visible Integration"), "{screen}");
+        assert!(!screen.contains("Hidden Integration"), "{screen}");
+        assert!(!screen.contains("missing-integration-root"), "{screen}");
+
+        app.cfg.behavior.show_missing_sources = true;
+        let screen = render(&mut app, 100, 30);
+        assert!(screen.contains("Hidden Integration"), "{screen}");
+        assert!(screen.contains("missing-integration-root"), "{screen}");
     }
 }

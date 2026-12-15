@@ -1,6 +1,7 @@
 //! Prompt-to-skill routing suggestions.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::LazyLock;
 
 use crate::asset::{Asset, Kind};
 
@@ -159,6 +160,20 @@ fn is_stopword(token: &str) -> bool {
     STOPWORDS.contains(&token)
 }
 
+const SYNONYM_GROUPS: &[&[&str]] = &[
+    &["create", "make", "build", "generate", "author"],
+    &["fix", "repair", "debug", "resolve"],
+    &["deploy", "release", "ship", "publish"],
+    &["review", "audit", "inspect", "check"],
+    &["convert", "transform", "export", "render"],
+    &["image", "picture", "photo", "graphic"],
+    &["docs", "documentation", "document"],
+    &["setup", "install", "configure"],
+    &["remove", "delete", "clean"],
+    &["theme", "color", "palette", "style"],
+    &["crash", "segfault", "abort"],
+];
+
 /// Lowercase alphanumeric tokens, dropping punctuation, stopwords, and
 /// single-character tokens.
 fn tokenize(text: &str) -> Vec<String> {
@@ -167,6 +182,127 @@ fn tokenize(text: &str) -> Vec<String> {
         .filter(|token| token.chars().count() > 1 && !is_stopword(token))
         .map(str::to_string)
         .collect()
+}
+
+fn has_vowel(word: &str) -> bool {
+    word.chars()
+        .any(|c| matches!(c, 'a' | 'e' | 'i' | 'o' | 'u' | 'y'))
+}
+
+fn collapse_double_consonant(word: &mut String) {
+    let mut chars: Vec<char> = word.chars().collect();
+    if chars.len() >= 2 {
+        let last = chars[chars.len() - 1];
+        let prev = chars[chars.len() - 2];
+        if last == prev && last.is_alphabetic() && !matches!(last, 'l' | 's' | 'z') {
+            chars.pop();
+            *word = chars.into_iter().collect();
+        }
+    }
+}
+
+/// Crude stemming for common plural, gerund, past-tense, and trailing-`e`
+/// variants. Short tokens (three characters or fewer) are left untouched so
+/// terms such as `pdf` and `ci` stay intact.
+fn stem(token: &str) -> String {
+    if token.chars().count() <= 3 {
+        return token.to_string();
+    }
+    let mut word = token.to_string();
+
+    if word.ends_with("ies") && word.chars().count() > 4 {
+        word.truncate(word.len() - 3);
+        word.push('y');
+    } else if word.ends_with("sses")
+        || word.ends_with("shes")
+        || word.ends_with("ches")
+        || word.ends_with("xes")
+        || word.ends_with("zes")
+    {
+        word.truncate(word.len() - 2);
+    } else if word.ends_with('s')
+        && !word.ends_with("ss")
+        && !word.ends_with("us")
+        && !word.ends_with("is")
+        && word.chars().count() > 3
+    {
+        word.truncate(word.len() - 1);
+    }
+
+    if word.ends_with("ing") && word.chars().count() > 5 {
+        let base = &word[..word.len() - 3];
+        if has_vowel(base) {
+            word.truncate(word.len() - 3);
+            collapse_double_consonant(&mut word);
+        }
+    } else if word.ends_with("ed") && word.chars().count() > 4 {
+        let base = &word[..word.len() - 2];
+        if has_vowel(base) {
+            word.truncate(word.len() - 2);
+            collapse_double_consonant(&mut word);
+        }
+    }
+
+    if word.chars().count() > 3 && word.ends_with('e') {
+        word.truncate(word.len() - 1);
+    }
+
+    word
+}
+
+static SYNONYM_STEMS: LazyLock<BTreeMap<String, usize>> = LazyLock::new(|| {
+    let mut map = BTreeMap::new();
+    for (index, group) in SYNONYM_GROUPS.iter().enumerate() {
+        for word in *group {
+            map.insert(stem(word), index);
+        }
+    }
+    map
+});
+
+fn synonym_group_for(stemmed: &str) -> Option<usize> {
+    SYNONYM_STEMS.get(stemmed).copied()
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct NormToken {
+    raw: String,
+    stem: String,
+    group: Option<usize>,
+}
+
+impl NormToken {
+    fn new(raw: String) -> Self {
+        let stem = stem(&raw);
+        let group = synonym_group_for(&stem);
+        Self { raw, stem, group }
+    }
+}
+
+fn normalized_tokens(text: &str) -> Vec<NormToken> {
+    tokenize(text).into_iter().map(NormToken::new).collect()
+}
+
+fn exact_token_match(tokens: &[NormToken], prompt: &NormToken) -> bool {
+    tokens.iter().any(|token| token.stem == prompt.stem)
+}
+
+fn synonym_token_matches(
+    tokens: &[NormToken],
+    prompt: &NormToken,
+    reasons: &mut BTreeSet<String>,
+) -> bool {
+    let Some(group) = prompt.group else {
+        return false;
+    };
+    let mut matched = false;
+    for token in tokens {
+        if token.group == Some(group) && token.stem != prompt.stem {
+            reasons.insert(format!("synonym:{}~{}", prompt.raw, token.raw));
+            matched = true;
+        }
+    }
+    matched
 }
 
 /// Lowercase non-alphanumeric separators collapsed to single spaces, keeping
@@ -192,16 +328,20 @@ fn substring_contains(haystack: &str, needle: &str) -> bool {
     needle.chars().count() >= 3 && haystack.contains(needle)
 }
 
-fn score_asset(asset: &Asset, prompt_tokens: &[String], prompt_plain: &str) -> (i64, Vec<String>) {
-    let name_tokens = tokenize(&asset.name);
+fn score_asset(
+    asset: &Asset,
+    prompt_tokens: &[NormToken],
+    prompt_plain: &str,
+) -> (i64, Vec<String>) {
+    let name_tokens = normalized_tokens(&asset.name);
     let name_plain = plain_words(&asset.name);
-    let desc_tokens: BTreeSet<String> = tokenize(&asset.description).into_iter().collect();
+    let desc_tokens = normalized_tokens(&asset.description);
     let desc_plain = plain_words(&asset.description);
 
     let mut score: i64 = 0;
     let mut reasons: BTreeSet<String> = BTreeSet::new();
 
-    let prompt_unique: BTreeSet<&String> = prompt_tokens.iter().collect();
+    let prompt_unique: BTreeSet<&NormToken> = prompt_tokens.iter().collect();
 
     // Exact name match (whole name appears as a bounded phrase in the prompt,
     // or the prompt is exactly the name).
@@ -214,15 +354,17 @@ fn score_asset(asset: &Asset, prompt_tokens: &[String], prompt_plain: &str) -> (
 
     // Name token matches.
     for token in &prompt_unique {
-        if name_tokens.iter().any(|name_token| name_token == *token) {
+        if exact_token_match(&name_tokens, token) {
             score += 60;
-            reasons.insert(format!("name:{token}"));
+            reasons.insert(format!("name:{}", token.raw));
         } else if name_tokens
             .iter()
-            .any(|name_token| substring_contains(name_token, token))
+            .any(|name_token| substring_contains(&name_token.raw, &token.raw))
         {
             score += 20;
-            reasons.insert(format!("name:{token}"));
+            reasons.insert(format!("name:{}", token.raw));
+        } else if synonym_token_matches(&name_tokens, token, &mut reasons) {
+            score += 8;
         }
     }
 
@@ -232,16 +374,18 @@ fn score_asset(asset: &Asset, prompt_tokens: &[String], prompt_plain: &str) -> (
         if tag.is_empty() {
             continue;
         }
-        let tag_tokens: BTreeSet<String> = tokenize(&tag).into_iter().collect();
+        let tag_tokens = normalized_tokens(&tag);
         let tag_plain = plain_words(&tag);
         let tag_phrase = contains_phrase(prompt_plain, &tag_plain) && tag_plain.contains(' ');
         for token in &prompt_unique {
-            if *token == &tag || tag_tokens.contains(*token) {
+            if token.raw == tag || exact_token_match(&tag_tokens, token) {
                 score += 50;
                 reasons.insert(format!("tag:{tag}"));
-            } else if substring_contains(&tag_plain, token) {
+            } else if substring_contains(&tag_plain, &token.raw) {
                 score += 25;
                 reasons.insert(format!("tag:{tag}"));
+            } else if synonym_token_matches(&tag_tokens, token, &mut reasons) {
+                score += 6;
             }
         }
         if tag_phrase && tag_plain.split(' ').count() >= 2 {
@@ -252,18 +396,20 @@ fn score_asset(asset: &Asset, prompt_tokens: &[String], prompt_plain: &str) -> (
 
     // Description token overlaps.
     for token in &prompt_unique {
-        if desc_tokens.contains(*token) {
+        if exact_token_match(&desc_tokens, token) {
             score += 10;
-            reasons.insert(format!("description:{token}"));
-        } else if substring_contains(&desc_plain, token) {
+            reasons.insert(format!("description:{}", token.raw));
+        } else if substring_contains(&desc_plain, &token.raw) {
             score += 5;
-            reasons.insert(format!("description:{token}"));
+            reasons.insert(format!("description:{}", token.raw));
+        } else if synonym_token_matches(&desc_tokens, token, &mut reasons) {
+            score += 4;
         }
     }
 
     // Phrase bonus: adjacent prompt word pairs found in the description.
     for pair in prompt_tokens.windows(2) {
-        let phrase = format!("{} {}", pair[0], pair[1]);
+        let phrase = format!("{} {}", pair[0].raw, pair[1].raw);
         if contains_phrase(&desc_plain, &phrase) {
             score += 15;
             reasons.insert(format!("description:{phrase}"));
@@ -278,7 +424,7 @@ pub fn rank(assets: &[Asset], prompt: &str, kind: Option<Kind>, limit: usize) ->
         return Vec::new();
     }
 
-    let prompt_tokens = tokenize(prompt);
+    let prompt_tokens = normalized_tokens(prompt);
     if prompt_tokens.is_empty() {
         return Vec::new();
     }
@@ -467,5 +613,87 @@ mod tests {
         sorted.dedup();
         assert_eq!(reasons, &sorted);
         assert!(!reasons.is_empty());
+    }
+
+    #[test]
+    fn synonym_only_match_scores_below_exact() {
+        let assets = vec![
+            asset("generate", Kind::Skill, &[], "Unrelated helper."),
+            asset("create", Kind::Skill, &[], "Unrelated helper."),
+        ];
+
+        let ranked = rank(&assets, "create", None, 10);
+        assert_eq!(ranked.len(), 2);
+        assert_eq!(ranked[0].index, 1);
+        assert_eq!(ranked[1].index, 0);
+        assert!(ranked[0].score > ranked[1].score);
+        assert!(ranked[0].matched.contains(&"name:create".to_string()));
+        assert!(
+            ranked[1]
+                .matched
+                .contains(&"synonym:create~generate".to_string())
+        );
+    }
+
+    #[test]
+    fn plural_and_gerund_normalization_matches() {
+        let assets = vec![asset("convert", Kind::Skill, &["document"], "Image tools.")];
+
+        let ranked = rank(&assets, "converting documents images", None, 10);
+        assert_eq!(ranked.len(), 1);
+        assert!(ranked[0].matched.contains(&"name:converting".to_string()));
+        assert!(ranked[0].matched.contains(&"tag:document".to_string()));
+        assert!(
+            ranked[0]
+                .matched
+                .contains(&"description:images".to_string())
+        );
+    }
+
+    #[test]
+    fn unrelated_prompt_does_not_match_synonyms() {
+        let assets = vec![
+            asset("generate", Kind::Skill, &["create"], "Build images."),
+            asset("convert", Kind::Skill, &["document"], "Transform files."),
+        ];
+
+        assert!(rank(&assets, "bake sourdough bread", None, 10).is_empty());
+    }
+
+    #[test]
+    fn synonym_reasons_are_deterministic() {
+        let assets = vec![asset("generate", Kind::Skill, &[], "Build create helpers.")];
+
+        let first = rank(&assets, "create generate", None, 10);
+        let second = rank(&assets, "create generate", None, 10);
+        assert_eq!(first, second);
+        assert_eq!(first.len(), 1);
+        let reasons = &first[0].matched;
+        let mut sorted = reasons.clone();
+        sorted.sort();
+        sorted.dedup();
+        assert_eq!(reasons, &sorted);
+        assert!(reasons.iter().any(|reason| reason.starts_with("synonym:")));
+    }
+
+    #[test]
+    fn synonym_matches_respect_kind_and_limit() {
+        let assets = vec![
+            asset("generate", Kind::Skill, &[], "Unrelated helper."),
+            asset("build", Kind::Skill, &[], "Unrelated helper."),
+            asset("create", Kind::Command, &[], "Unrelated helper."),
+        ];
+
+        let ranked = rank(&assets, "create", Some(Kind::Skill), 1);
+        assert_eq!(ranked.len(), 1);
+        assert_eq!(assets[ranked[0].index].kind, Kind::Skill);
+        assert!(
+            ranked[0]
+                .matched
+                .iter()
+                .any(|reason| reason.starts_with("synonym:create~"))
+        );
+
+        assert!(rank(&assets, "create", Some(Kind::Skill), 0).is_empty());
     }
 }

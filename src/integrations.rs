@@ -137,6 +137,27 @@ pub fn existing_sources() -> Vec<Source> {
         .collect()
 }
 
+/// True only for exact documented integration roots (user or project bases),
+/// matching both the configured path and its expanded filesystem path.
+pub fn is_documented_source(source: &Source) -> bool {
+    INTEGRATIONS.iter().any(|integration| {
+        if !integration.kinds.contains(&source.kind) {
+            return false;
+        }
+        let Some(dir) = integration.dir_for(source.kind) else {
+            return false;
+        };
+        integration
+            .user_bases
+            .iter()
+            .chain(integration.project_bases.iter())
+            .any(|base| {
+                let path = format!("{base}/{dir}");
+                source.path == path || source.resolved() == crate::config::expand_path(&path)
+            })
+    })
+}
+
 fn sources_for_base(mut include_base: impl FnMut(&str) -> bool) -> Vec<Source> {
     let mut sources = Vec::new();
     for integration in INTEGRATIONS {
@@ -317,6 +338,20 @@ mod tests {
                 assert_eq!(present, should_exist, "base {base}");
             }
         }
+    }
+
+    #[test]
+    fn documented_sources_match_only_integration_roots() {
+        let pi_user = Source::new(Kind::Skill, "~/.pi/agent/skills");
+        let pi_prompts = Source::new(Kind::Command, "~/.pi/agent/prompts");
+        let project = Source::new(Kind::Skill, "./.pi/skills");
+        let custom = Source::new(Kind::Skill, "~/custom/skills");
+        let wrong_kind = Source::new(Kind::Agent, "~/.pi/agent/skills");
+        assert!(is_documented_source(&pi_user));
+        assert!(is_documented_source(&pi_prompts));
+        assert!(is_documented_source(&project));
+        assert!(!is_documented_source(&custom));
+        assert!(!is_documented_source(&wrong_kind));
     }
 
     #[test]

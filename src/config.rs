@@ -58,6 +58,13 @@ impl Config {
             .or_else(|| self.sources.iter().find(|source| source.kind == kind))
     }
 
+    /// Whether a configured source is shown in the default UI/list view.
+    /// Missing documented integration roots are hidden until
+    /// `behavior.show_missing_sources` is enabled; custom paths stay visible.
+    pub fn source_visible(&self, source: &Source) -> bool {
+        self.behavior.show_missing_sources || source.label.is_none() || source.resolved().is_dir()
+    }
+
     /// Merge defaults for partial maps and clamp nonsensical values. Returns
     /// human-readable warnings (also used by `arsenal config validate`).
     pub fn normalize(&mut self) -> Vec<String> {
@@ -766,6 +773,148 @@ pub fn remove_source(config_path: &Path, path: &str, kind: Option<Kind>) -> Resu
     Ok(removed)
 }
 
+#[derive(Clone, Debug, Serialize)]
+pub struct PruneReport {
+    pub removed: Vec<Source>,
+    pub kept: usize,
+    pub dry_run: bool,
+}
+
+/// Remove missing documented integration roots from both the main config and
+/// the managed overlay. Custom paths, existing directories, comments outside
+/// removed `[[sources]]` blocks, and unrelated settings are left untouched.
+pub fn prune_missing_sources(config_path: &Path, dry_run: bool) -> Result<PruneReport, String> {
+    let overlay_path = sources_path(config_path);
+    let main_plan = plan_prune_file(config_path, true)?;
+    let overlay_plan = plan_prune_file(&overlay_path, false)?;
+
+    let mut removed = Vec::new();
+    let mut kept = 0;
+    let mut writes: Vec<(&Path, &str)> = Vec::new();
+    if let Some(plan) = main_plan.as_ref() {
+        removed.extend(plan.removed.iter().cloned());
+        kept += plan.kept;
+        if plan.changed {
+            writes.push((config_path, plan.text.as_str()));
+        }
+    }
+    if let Some(plan) = overlay_plan.as_ref() {
+        removed.extend(plan.removed.iter().cloned());
+        kept += plan.kept;
+        if plan.changed {
+            writes.push((overlay_path.as_path(), plan.text.as_str()));
+        }
+    }
+    if !dry_run {
+        for (path, text) in writes {
+            fs::write(path, text).map_err(|error| format!("{}: {error}", path.display()))?;
+        }
+    }
+    Ok(PruneReport {
+        removed,
+        kept,
+        dry_run,
+    })
+}
+
+struct PrunePlan {
+    text: String,
+    removed: Vec<Source>,
+    kept: usize,
+    changed: bool,
+}
+
+fn is_table_header(trimmed: &str) -> bool {
+    trimmed.starts_with('[')
+}
+
+fn is_sources_header(trimmed: &str) -> bool {
+    let Some(rest) = trimmed.strip_prefix("[[sources]]") else {
+        return false;
+    };
+    let rest = rest.trim();
+    rest.is_empty() || rest.starts_with('#')
+}
+
+fn is_prunable_source(source: &Source) -> bool {
+    crate::integrations::is_documented_source(source) && !source.resolved().is_dir()
+}
+
+fn plan_prune_file(path: &Path, main: bool) -> Result<Option<PrunePlan>, String> {
+    let text = match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(format!("{}: {error}", path.display())),
+    };
+    if main {
+        toml::from_str::<Config>(&text).map_err(|error| format!("{}: {error}", path.display()))?;
+    } else {
+        toml::from_str::<SourceOverlay>(&text)
+            .map_err(|error| format!("{}: {error}", path.display()))?;
+    }
+
+    let lines: Vec<&str> = text.split_inclusive('\n').collect();
+    let mut out = String::with_capacity(text.len());
+    let mut removed = Vec::new();
+    let mut kept = 0usize;
+    let mut changed = false;
+    let mut i = 0;
+    while i < lines.len() {
+        if is_sources_header(lines[i].trim()) {
+            let mut end = i + 1;
+            while end < lines.len() && !is_table_header(lines[end].trim()) {
+                end += 1;
+            }
+            // Keep trailing blank/comment lines outside the removed block.
+            let mut trim = end;
+            while trim > i + 1 {
+                let candidate = lines[trim - 1].trim();
+                if candidate.is_empty() || candidate.starts_with('#') {
+                    trim -= 1;
+                } else {
+                    break;
+                }
+            }
+            let block_text: String = lines[i..end].concat();
+            let block: SourceOverlay = toml::from_str(&block_text)
+                .map_err(|error| format!("{}: {error}", path.display()))?;
+            if !block.sources.is_empty() && block.sources.iter().all(is_prunable_source) {
+                removed.extend(block.sources);
+                changed = true;
+                let mut next = trim;
+                while next < end && lines[next].trim().is_empty() {
+                    next += 1;
+                }
+                i = next;
+                continue;
+            }
+            kept += block.sources.len();
+            for line in &lines[i..end] {
+                out.push_str(line);
+            }
+            i = end;
+            continue;
+        }
+        out.push_str(lines[i]);
+        i += 1;
+    }
+    if changed {
+        if main {
+            toml::from_str::<Config>(&out)
+                .map_err(|error| format!("{}: {error}", path.display()))?;
+        } else {
+            toml::from_str::<SourceOverlay>(&out)
+                .map_err(|error| format!("{}: {error}", path.display()))?;
+        }
+    }
+    Ok(Some(PrunePlan {
+        text: out,
+        removed,
+        kept,
+        changed,
+    }))
+}
+
 fn same_source(left: &Source, right: &Source) -> bool {
     if left.kind != right.kind {
         return false;
@@ -1138,5 +1287,181 @@ mod tests {
                 .any(|warning| warning.contains("extra key bindings")),
             "{warnings:?}"
         );
+    }
+
+    #[test]
+    fn source_visibility_follows_behavior_and_labels() {
+        let dir = tempfile::tempdir().unwrap();
+        let existing = dir.path().join("existing");
+        fs::create_dir_all(&existing).unwrap();
+
+        let mut config = Config {
+            behavior: Behavior {
+                show_missing_sources: false,
+                ..Behavior::default()
+            },
+            ..Config::default()
+        };
+        let mut hidden = Source::new(Kind::Skill, "./.omp/skills");
+        hidden.label = Some("OMP".into());
+        assert!(!config.source_visible(&hidden));
+
+        let mut existing_labeled = Source::new(Kind::Skill, existing.to_string_lossy());
+        existing_labeled.label = Some("OMP".into());
+        assert!(config.source_visible(&existing_labeled));
+
+        let custom_missing = Source::new(Kind::Skill, dir.path().join("missing").to_string_lossy());
+        assert!(config.source_visible(&custom_missing));
+
+        config.behavior.show_missing_sources = true;
+        assert!(config.source_visible(&hidden));
+    }
+
+    #[test]
+    fn prune_dry_run_and_apply_preserve_comments_and_custom_sources() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join("config.toml");
+        let existing = dir.path().join("existing-skills");
+        fs::create_dir_all(&existing).unwrap();
+        let custom_missing = dir.path().join("custom-missing");
+
+        let main_before = format!(
+            "# my header comment\n\
+             [behavior]\n\
+             scan_depth = 2\n\
+             \n\
+             # OMP missing root\n\
+             [[sources]]\n\
+             kind = \"skill\"\n\
+             path = \"./.omp/skills\"\n\
+             label = \"OMP\"\n\
+             \n\
+             # custom comment\n\
+             [[sources]]\n\
+             kind = \"skill\"\n\
+             path = \"{}\"\n\
+             \n\
+             [[sources]]\n\
+             kind = \"agent\"\n\
+             path = \"{}\"\n",
+            existing.display(),
+            custom_missing.display()
+        );
+        let overlay_before = format!(
+            "# overlay header\n\
+             [[sources]]\n\
+             kind = \"command\"\n\
+             path = \"./.omp/commands\"\n\
+             label = \"OMP\"\n\
+             \n\
+             # keep custom overlay comment\n\
+             [[sources]]\n\
+             kind = \"rule\"\n\
+             path = \"{}\"\n",
+            custom_missing.display()
+        );
+        fs::write(&config_path, &main_before).unwrap();
+        fs::write(sources_path(&config_path), &overlay_before).unwrap();
+
+        let dry = prune_missing_sources(&config_path, true).unwrap();
+        assert!(dry.dry_run);
+        assert_eq!(dry.removed.len(), 2);
+        assert_eq!(dry.kept, 3);
+        assert_eq!(fs::read_to_string(&config_path).unwrap(), main_before);
+        assert_eq!(
+            fs::read_to_string(sources_path(&config_path)).unwrap(),
+            overlay_before
+        );
+
+        let applied = prune_missing_sources(&config_path, false).unwrap();
+        assert!(!applied.dry_run);
+        assert_eq!(applied.removed.len(), 2);
+        assert_eq!(applied.kept, 3);
+        assert_eq!(
+            applied
+                .removed
+                .iter()
+                .map(|source| (source.kind, source.path.as_str()))
+                .collect::<Vec<_>>(),
+            vec![
+                (Kind::Skill, "./.omp/skills"),
+                (Kind::Command, "./.omp/commands")
+            ]
+        );
+
+        let main_after = fs::read_to_string(&config_path).unwrap();
+        assert!(main_after.contains("# my header comment"));
+        assert!(main_after.contains("scan_depth = 2"));
+        assert!(main_after.contains("# OMP missing root"));
+        assert!(main_after.contains("# custom comment"));
+        assert!(main_after.contains(&existing.display().to_string()));
+        assert!(main_after.contains(&custom_missing.display().to_string()));
+        assert!(!main_after.contains("./.omp/skills"));
+        assert!(!main_after.contains("label = \"OMP\""));
+
+        let overlay_after = fs::read_to_string(sources_path(&config_path)).unwrap();
+        assert!(overlay_after.contains("# overlay header"));
+        assert!(overlay_after.contains("# keep custom overlay comment"));
+        assert!(overlay_after.contains(&custom_missing.display().to_string()));
+        assert!(!overlay_after.contains("./.omp/commands"));
+
+        let (config, warnings) = load(&config_path).unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert!(
+            config
+                .sources
+                .iter()
+                .any(|source| source.resolved() == existing)
+        );
+
+        let again = prune_missing_sources(&config_path, false).unwrap();
+        assert!(again.removed.is_empty());
+        assert_eq!(again.kept, 3);
+        assert_eq!(fs::read_to_string(&config_path).unwrap(), main_after);
+        assert_eq!(
+            fs::read_to_string(sources_path(&config_path)).unwrap(),
+            overlay_after
+        );
+    }
+
+    #[test]
+    fn prune_without_files_or_source_blocks_writes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing_path = dir.path().join("config.toml");
+        let report = prune_missing_sources(&missing_path, false).unwrap();
+        assert!(report.removed.is_empty());
+        assert_eq!(report.kept, 0);
+        assert!(!missing_path.exists());
+        assert!(!sources_path(&missing_path).exists());
+
+        let text = "# just comments\n[behavior]\nscan_depth = 2\n";
+        fs::write(&missing_path, text).unwrap();
+        let report = prune_missing_sources(&missing_path, false).unwrap();
+        assert!(report.removed.is_empty());
+        assert_eq!(report.kept, 0);
+        assert_eq!(fs::read_to_string(&missing_path).unwrap(), text);
+        assert!(!sources_path(&missing_path).exists());
+    }
+
+    #[test]
+    fn prune_malformed_config_returns_error_without_writing() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join("config.toml");
+        let main = "[[sources]]\nkind = \"skill\"\npath = \"./.omp/skills\"\n";
+        fs::write(&config_path, main).unwrap();
+        fs::write(sources_path(&config_path), "[[sources]\n").unwrap();
+
+        let error = prune_missing_sources(&config_path, false).unwrap_err();
+        assert!(error.contains("sources.toml"), "{error}");
+        assert_eq!(fs::read_to_string(&config_path).unwrap(), main);
+        assert_eq!(
+            fs::read_to_string(sources_path(&config_path)).unwrap(),
+            "[[sources]\n"
+        );
+
+        fs::remove_file(sources_path(&config_path)).unwrap();
+        fs::write(&config_path, "[behavior\n").unwrap();
+        let error = prune_missing_sources(&config_path, false).unwrap_err();
+        assert!(error.contains("config.toml"), "{error}");
     }
 }

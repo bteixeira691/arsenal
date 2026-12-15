@@ -375,6 +375,18 @@ enum SourcesAction {
         /// Emit JSON for scripting
         #[arg(long)]
         json: bool,
+        /// Include missing integration roots hidden by default
+        #[arg(long)]
+        all: bool,
+    },
+    /// Remove missing documented integration roots from config files
+    Prune {
+        /// Report what would be removed without writing files
+        #[arg(long)]
+        dry_run: bool,
+        /// Emit JSON for scripting
+        #[arg(long)]
+        json: bool,
     },
     /// Add an existing folder as a source
     Add {
@@ -1964,7 +1976,7 @@ fn remove_selected(cfg: &Config, asset: &Asset, purge: bool) -> Result<()> {
 
 fn sources_command(action: &SourcesAction, config_path: &Path) -> Result<()> {
     match action {
-        SourcesAction::List { json } => {
+        SourcesAction::List { json, all } => {
             let (config, warnings) = load_config(config_path, &[])?;
             for warning in warnings {
                 eprintln!("warning: {warning}");
@@ -1972,6 +1984,7 @@ fn sources_command(action: &SourcesAction, config_path: &Path) -> Result<()> {
             let items: Vec<SourceOut> = config
                 .sources
                 .iter()
+                .filter(|source| *all || config.source_visible(source))
                 .map(|source| SourceOut {
                     kind: source.kind.as_str(),
                     path: source.path.clone(),
@@ -1989,6 +2002,65 @@ fn sources_command(action: &SourcesAction, config_path: &Path) -> Result<()> {
                         item.kind,
                         if item.exists { "ok" } else { "missing" },
                         item.path
+                    );
+                }
+            }
+        }
+        SourcesAction::Prune { dry_run, json } => {
+            let (_, warnings) = load_config(config_path, &[])?;
+            for warning in warnings {
+                eprintln!("warning: {warning}");
+            }
+            let report =
+                config::prune_missing_sources(config_path, *dry_run).map_err(anyhow::Error::msg)?;
+            if *json {
+                let removed: Vec<_> = report
+                    .removed
+                    .iter()
+                    .map(|source| {
+                        serde_json::json!({
+                            "kind": source.kind.as_str(),
+                            "path": source.path,
+                            "label": source.label,
+                        })
+                    })
+                    .collect();
+                let payload = serde_json::json!({
+                    "removed": removed,
+                    "kept": report.kept,
+                    "dry_run": report.dry_run,
+                });
+                println!("{}", serde_json::to_string_pretty(&payload)?);
+            } else {
+                for source in &report.removed {
+                    println!("removed {} {}", source.kind.as_str(), source.path);
+                }
+                if report.removed.is_empty() {
+                    println!(
+                        "no missing documented sources to remove (kept {})",
+                        report.kept
+                    );
+                } else if report.dry_run {
+                    println!(
+                        "dry run: would remove {} source entr{}; kept {}",
+                        report.removed.len(),
+                        if report.removed.len() == 1 {
+                            "y"
+                        } else {
+                            "ies"
+                        },
+                        report.kept
+                    );
+                } else {
+                    println!(
+                        "removed {} source entr{}; kept {}",
+                        report.removed.len(),
+                        if report.removed.len() == 1 {
+                            "y"
+                        } else {
+                            "ies"
+                        },
+                        report.kept
                     );
                 }
             }
