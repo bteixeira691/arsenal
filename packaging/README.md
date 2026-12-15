@@ -32,8 +32,8 @@ Visual C++ Redistributable (`VCRUNTIME140.dll`).
 ## Release
 
 ```sh
-git tag v0.7.2
-git push origin v0.7.2
+git tag v0.7.3
+git push origin v0.7.3
 ```
 
 `.github/workflows/release-bun.yml` validates the tag against `Cargo.toml` and
