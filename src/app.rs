@@ -14,6 +14,7 @@ use ratatui_textarea::TextArea;
 use crate::asset::{self, Asset, CreateError, Kind};
 use crate::bundled;
 use crate::config::{self, Config, Level, Source};
+use crate::context;
 use crate::history;
 use crate::install;
 use crate::keys::{Action, Chord, Keymap, Resolution};
@@ -1448,38 +1449,52 @@ impl App {
                     self.bundled = Some(state);
                     return;
                 };
-                let force = if key.code == KeyCode::Char('f') {
-                    true
-                } else {
-                    match destination.status {
-                        bundled::BundledStatus::Current => {
-                            state.error =
-                                Some("Already up to date — press f to force reinstall.".into());
+                let force = key.code == KeyCode::Char('f');
+                if !force && destination.status == bundled::BundledStatus::Current {
+                    state.error = Some("Already up to date — press f to force reinstall.".into());
+                    self.bundled = Some(state);
+                    return;
+                }
+                let mut installed = Vec::new();
+                for skill in bundled::SKILLS {
+                    let status = bundled::destination_status(&destination.path, skill);
+                    if status == bundled::BundledStatus::Current && !force {
+                        continue;
+                    }
+                    let overwrite = force || status == bundled::BundledStatus::Outdated;
+                    match bundled::install(skill, &destination.path, overwrite) {
+                        Ok(path) => installed.push((skill, path)),
+                        Err(error) => {
+                            state.error = Some(format!("{error:#}"));
                             self.bundled = Some(state);
                             return;
                         }
-                        bundled::BundledStatus::Outdated => true,
-                        bundled::BundledStatus::Missing => false,
                     }
-                };
-                let skill = &bundled::SKILLS[0];
-                match bundled::install(skill, &destination.path, force) {
-                    Ok(path) => {
-                        self.mode = Mode::Normal;
-                        self.reload(false);
-                        self.reveal_path(&path);
-                        self.set_status(
-                            format!(
-                                "Installed bundled skill `{}` -> {}",
-                                skill.name,
-                                path.display()
-                            ),
-                            Level::Success,
-                        );
-                        return;
-                    }
-                    Err(error) => state.error = Some(format!("{error:#}")),
                 }
+                if installed.is_empty() {
+                    state.error = Some("Already up to date — press f to force reinstall.".into());
+                    self.bundled = Some(state);
+                    return;
+                }
+                let count = installed.len();
+                let first_path = installed[0].1.clone();
+                let message = if count == 1 {
+                    format!(
+                        "Installed bundled skill `{}` -> {}",
+                        installed[0].0.name,
+                        first_path.display()
+                    )
+                } else {
+                    format!(
+                        "Installed {count} bundled skills -> {}",
+                        first_path.display()
+                    )
+                };
+                self.mode = Mode::Normal;
+                self.reload(false);
+                self.reveal_path(&first_path);
+                self.set_status(message, Level::Success);
+                return;
             }
             _ => {}
         }
@@ -1541,16 +1556,82 @@ impl App {
         self.picker = Some(state);
     }
 
-    fn run_suggest(&mut self, prompt: &str) {
-        let prompt = prompt.trim();
-        if prompt.is_empty() {
-            self.set_status("Usage: :suggest <prompt>", Level::Error);
-            return;
+    fn run_suggest(&mut self, args: &str) {
+        const USAGE: &str =
+            ":suggest [--changed] [--language LANG] [--principle NAME] [--path PATH]... <prompt>";
+        fn take_value(
+            flag: &str,
+            inline: Option<&str>,
+            tokens: &mut std::str::SplitWhitespace<'_>,
+            usage: &str,
+        ) -> Result<String, String> {
+            let value = match inline {
+                Some(value) => {
+                    if value.is_empty() {
+                        return Err(format!("Missing value for `{flag}` · Usage: {usage}"));
+                    }
+                    value
+                }
+                None => tokens
+                    .next()
+                    .ok_or_else(|| format!("Missing value for `{flag}` · Usage: {usage}"))?,
+            };
+            if value.is_empty() {
+                return Err(format!("Missing value for `{flag}` · Usage: {usage}"));
+            }
+            Ok(value.to_string())
         }
-        let mut suggestions = suggest::rank(&self.assets, prompt, Some(Kind::Skill), 5);
+        fn parse(args: &str, usage: &str) -> Result<(context::ContextRequest, String), String> {
+            let mut request = context::ContextRequest::default();
+            let mut prompt_words = Vec::new();
+            let mut tokens = args.split_whitespace();
+            while let Some(token) = tokens.next() {
+                if token == "--changed" {
+                    request.changed = true;
+                } else if token == "--language" || token.starts_with("--language=") {
+                    let inline = token.strip_prefix("--language=");
+                    request
+                        .languages
+                        .push(take_value("--language", inline, &mut tokens, usage)?);
+                } else if token == "--principle" || token.starts_with("--principle=") {
+                    let inline = token.strip_prefix("--principle=");
+                    request
+                        .principles
+                        .push(take_value("--principle", inline, &mut tokens, usage)?);
+                } else if token == "--path" || token.starts_with("--path=") {
+                    let inline = token.strip_prefix("--path=");
+                    request.paths.push(PathBuf::from(take_value(
+                        "--path",
+                        inline,
+                        &mut tokens,
+                        usage,
+                    )?));
+                } else {
+                    prompt_words.push(token);
+                }
+            }
+            let prompt = prompt_words.join(" ");
+            if prompt.is_empty() {
+                return Err(format!("Usage: {usage}"));
+            }
+            Ok((request, prompt))
+        }
+
+        let (request, prompt) = match parse(args, USAGE) {
+            Ok(parsed) => parsed,
+            Err(message) => {
+                self.set_status(message, Level::Error);
+                return;
+            }
+        };
+        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let context = context::resolve(&cwd, &request);
+        let mut suggestions =
+            suggest::rank_with_context(&self.assets, &prompt, Some(Kind::Skill), &context, 5);
         if suggestions.len() < 10 {
             let seen: Vec<usize> = suggestions.iter().map(|item| item.index).collect();
-            for suggestion in suggest::rank(&self.assets, prompt, None, 10) {
+            for suggestion in suggest::rank_with_context(&self.assets, &prompt, None, &context, 10)
+            {
                 if suggestions.len() >= 10 {
                     break;
                 }
@@ -1569,8 +1650,9 @@ impl App {
                 let asset = &self.assets[suggestion.index];
                 PickerItem {
                     label: format!(
-                        "{:>5}  {:<24}  {}",
+                        "{:>5}  {:<6}  {:<24}  {}",
                         suggestion.score,
+                        suggestion.confidence.as_str(),
                         asset.name,
                         asset.path.display()
                     ),
@@ -3825,7 +3907,6 @@ mod tests {
     fn bundled_enter_installs_updates_and_refuses_current() {
         use crate::bundled::{BundledStatus, SKILLS};
         let dir = tempfile::tempdir().unwrap();
-        let skill = &SKILLS[0];
 
         let missing_root = dir.path().join("missing-skills");
         let mut app = app_with_sources(dir.path());
@@ -3838,15 +3919,21 @@ mod tests {
         app.on_key(key(KeyCode::Enter));
         assert!(app.bundled.is_none());
         assert_eq!(app.mode, Mode::Normal);
-        assert_eq!(
-            fs::read_to_string(missing_root.join(skill.name).join("SKILL.md")).unwrap(),
-            skill.content
-        );
+        for skill in SKILLS {
+            let path = missing_root.join(skill.name).join("SKILL.md");
+            assert_eq!(fs::read_to_string(&path).unwrap(), skill.content);
+        }
 
         let outdated_root = dir.path().join("outdated-skills");
-        let installed = outdated_root.join(skill.name).join("SKILL.md");
-        fs::create_dir_all(installed.parent().unwrap()).unwrap();
-        fs::write(&installed, "old").unwrap();
+        for skill in SKILLS {
+            bundled::install(skill, &outdated_root, false).unwrap();
+        }
+        let stale = outdated_root.join(SKILLS[0].name).join("SKILL.md");
+        fs::write(&stale, "old").unwrap();
+        assert_eq!(
+            bundled::destination_bundle_status(&outdated_root),
+            BundledStatus::Outdated
+        );
         let mut app = app_with_sources(dir.path());
         app.mode = Mode::Bundled;
         app.bundled = Some(BundledState {
@@ -3856,12 +3943,19 @@ mod tests {
         });
         app.on_key(key(KeyCode::Enter));
         assert!(app.bundled.is_none());
-        assert_eq!(fs::read_to_string(&installed).unwrap(), skill.content);
+        for skill in SKILLS {
+            let path = outdated_root.join(skill.name).join("SKILL.md");
+            assert_eq!(fs::read_to_string(&path).unwrap(), skill.content);
+        }
 
         let current_root = dir.path().join("current-skills");
-        let current_path = current_root.join(skill.name).join("SKILL.md");
-        fs::create_dir_all(current_path.parent().unwrap()).unwrap();
-        fs::write(&current_path, skill.content).unwrap();
+        for skill in SKILLS {
+            bundled::install(skill, &current_root, false).unwrap();
+        }
+        assert_eq!(
+            bundled::destination_bundle_status(&current_root),
+            BundledStatus::Current
+        );
         let mut app = app_with_sources(dir.path());
         app.mode = Mode::Bundled;
         app.bundled = Some(BundledState {
@@ -3878,10 +3972,16 @@ mod tests {
                 .as_deref()
                 .is_some_and(|error| error.contains("press f"))
         );
-        fs::write(&current_path, "changed").unwrap();
+        for skill in SKILLS {
+            let path = current_root.join(skill.name).join("SKILL.md");
+            fs::write(&path, "changed").unwrap();
+        }
         app.on_key(key(KeyCode::Char('f')));
         assert!(app.bundled.is_none());
-        assert_eq!(fs::read_to_string(&current_path).unwrap(), skill.content);
+        for skill in SKILLS {
+            let path = current_root.join(skill.name).join("SKILL.md");
+            assert_eq!(fs::read_to_string(&path).unwrap(), skill.content);
+        }
     }
 
     #[test]
@@ -4271,5 +4371,103 @@ mod tests {
         assert_eq!(app.mode, Mode::Normal);
         assert!(app.picker.is_none());
         assert!(app.status.as_ref().unwrap().text.contains("No matching"));
+    }
+    #[test]
+    fn suggest_context_flags_rank_matching_skill_and_label_confidence() {
+        let dir = tempfile::tempdir().unwrap();
+        let rust_skill = dir.path().join("skills").join("rust-security-review");
+        create_skill(&rust_skill, "rust-security-review");
+        fs::write(
+            rust_skill.join("SKILL.md"),
+            "---\nname: rust-security-review\ndescription: Rust security code review for unsafe code\nlanguages: rust\nprinciples: security\nglobs: src/**\n---\n",
+        )
+        .unwrap();
+        let generic = dir.path().join("skills").join("review-helper");
+        create_skill(&generic, "review-helper");
+        fs::write(
+            generic.join("SKILL.md"),
+            "---\nname: review-helper\ndescription: General code review helper\n---\n",
+        )
+        .unwrap();
+        let mut app = app_with_sources(dir.path());
+
+        app.run_command(
+            "suggest --language rust review --principle=security my code --path src/lib.rs",
+        );
+        assert_eq!(app.mode, Mode::Picker);
+        let picker = app.picker.as_ref().unwrap();
+        assert!(picker.title.contains("Suggestions · review"));
+        assert_eq!(
+            picker.items[picker.selected].path,
+            rust_skill.join("SKILL.md")
+        );
+        let label = &picker.items[picker.selected].label;
+        assert!(label.contains("high"), "{label}");
+        assert!(label.contains("rust-security-review"), "{label}");
+        assert!(
+            label.contains(&rust_skill.join("SKILL.md").display().to_string()),
+            "{label}"
+        );
+    }
+
+    #[test]
+    fn suggest_context_matches_tags_only_legacy_skill() {
+        let dir = tempfile::tempdir().unwrap();
+        let legacy = dir.path().join("skills").join("legacy-review");
+        create_skill(&legacy, "legacy-review");
+        fs::write(
+            legacy.join("SKILL.md"),
+            "---\nname: legacy-review\ndescription: Review helper\ntags: [rust, security]\n---\n",
+        )
+        .unwrap();
+        let generic = dir.path().join("skills").join("review-generic");
+        create_skill(&generic, "review-generic");
+        fs::write(
+            generic.join("SKILL.md"),
+            "---\nname: review-generic\ndescription: Review helper\n---\n",
+        )
+        .unwrap();
+        let mut app = app_with_sources(dir.path());
+
+        app.run_command("suggest review my code --language rust --principle security");
+        assert_eq!(app.mode, Mode::Picker);
+        let picker = app.picker.as_ref().unwrap();
+        assert_eq!(picker.items[picker.selected].path, legacy.join("SKILL.md"));
+
+        app.run_command("suggest --changed review my code");
+        assert_eq!(app.mode, Mode::Picker);
+        assert!(
+            app.picker
+                .as_ref()
+                .unwrap()
+                .title
+                .contains("Suggestions · review my code")
+        );
+    }
+
+    #[test]
+    fn suggest_reports_usage_on_missing_flag_value_or_prompt() {
+        let dir = tempfile::tempdir().unwrap();
+        create_skill(&dir.path().join("skills").join("deploy"), "deploy");
+        let mut app = app_with_sources(dir.path());
+
+        for command in [
+            "suggest --language",
+            "suggest --principle",
+            "suggest --path",
+            "suggest --language= review my code",
+            "suggest --changed",
+        ] {
+            app.run_command(command);
+            assert_eq!(app.mode, Mode::Normal, "{command}");
+            assert!(app.picker.is_none(), "{command}");
+            let status = app.status.as_ref().unwrap();
+            assert_eq!(status.level, Level::Error, "{command}");
+            assert!(
+                status.text.contains(":suggest [--changed]"),
+                "{command}: {}",
+                status.text
+            );
+        }
     }
 }

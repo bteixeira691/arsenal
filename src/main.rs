@@ -5,6 +5,7 @@ mod app;
 mod asset;
 mod bundled;
 mod config;
+mod context;
 mod editor;
 mod history;
 mod install;
@@ -262,9 +263,27 @@ enum Command {
         /// Maximum number of suggestions (1-50)
         #[arg(long, value_name = "N", default_value_t = 5)]
         limit: usize,
+        /// Language context for matching (repeatable)
+        #[arg(long = "language", value_name = "LANG")]
+        language: Vec<String>,
+        /// Principle context for matching (repeatable)
+        #[arg(long = "principle", value_name = "NAME")]
+        principle: Vec<String>,
+        /// Workspace path context; language is detected from paths (repeatable)
+        #[arg(long = "path", value_name = "PATH")]
+        path: Vec<PathBuf>,
+        /// Add changed files from the current git workspace to path context
+        #[arg(long)]
+        changed: bool,
         /// Emit JSON
         #[arg(long)]
         json: bool,
+    },
+    /// Print agent instructions for using skill discovery
+    Instructions {
+        /// Integration whose instruction file hint to tailor (e.g. claude, omp)
+        #[arg(long, value_name = "ID")]
+        integration: Option<String>,
     },
     /// Create a new asset from a template
     New {
@@ -616,14 +635,27 @@ fn run(cli: Cli) -> Result<()> {
             prompt,
             kind,
             limit,
+            language,
+            principle,
+            path,
+            changed,
             json,
         }) => {
             let (cfg, warnings) = load_config(&config_path, &cli.roots)?;
             for warning in warnings {
                 eprintln!("warning: {warning}");
             }
-            suggest_command(&cfg, &prompt.join(" "), &kind, limit, json)
+            let request = context::ContextRequest {
+                languages: language,
+                principles: principle,
+                paths: path,
+                changed,
+            };
+            let cwd = std::env::current_dir()?;
+            let resolved = context::resolve(&cwd, &request);
+            suggest_command(&cfg, &prompt.join(" "), &kind, limit, &resolved, json)
         }
+        Some(Command::Instructions { integration }) => instructions_command(integration.as_deref()),
         Some(Command::New {
             kind,
             name,
@@ -922,10 +954,6 @@ fn bundled_list_command(
             .get_or_insert_with(HashSet::new)
             .insert(integration.name);
     }
-    let name = bundled::SKILLS
-        .first()
-        .map(|skill| skill.name)
-        .unwrap_or("");
     let destinations: Vec<bundled::Destination> = bundled::skill_destinations()
         .into_iter()
         .filter(|destination| {
@@ -937,25 +965,31 @@ fn bundled_list_command(
     if json {
         let items: Vec<BundledListOut> = destinations
             .iter()
-            .map(|destination| BundledListOut {
-                name,
-                integration: destination.integration,
-                root: destination.root.clone(),
-                path: destination.path.display().to_string(),
-                status: destination.status.as_str(),
+            .flat_map(|destination| {
+                bundled::SKILLS.iter().map(|skill| BundledListOut {
+                    name: skill.name,
+                    integration: destination.integration,
+                    root: destination.root.clone(),
+                    path: destination.path.display().to_string(),
+                    status: bundled::destination_status(&destination.path, skill).as_str(),
+                })
             })
             .collect();
         println!("{}", serde_json::to_string_pretty(&items)?);
         return Ok(());
     }
-    println!("{:<14} {:<9} PATH", "INTEGRATION", "STATUS");
+    println!("{:<14} {:<16} {:<9} PATH", "INTEGRATION", "SKILL", "STATUS");
     for destination in &destinations {
-        println!(
-            "{:<14} {:<9} {}",
-            destination.integration,
-            destination.status.as_str(),
-            compact_home(&destination.path)
-        );
+        for skill in bundled::SKILLS {
+            let status = bundled::destination_status(&destination.path, skill);
+            println!(
+                "{:<14} {:<16} {:<9} {}",
+                destination.integration,
+                skill.name,
+                status.as_str(),
+                compact_home(&destination.path)
+            );
+        }
     }
     Ok(())
 }
@@ -985,13 +1019,19 @@ fn bundled_command(
     }
     let mut installed = Vec::new();
     for root in &roots {
+        let all_current = bundled::SKILLS.iter().all(|skill| {
+            bundled::destination_status(root, skill) == bundled::BundledStatus::Current
+        });
+        if !force && all_current {
+            anyhow::bail!(
+                "bundled skills in {} are already current (use --force to reinstall)",
+                root.display()
+            );
+        }
         for skill in bundled::SKILLS {
             let status = bundled::destination_status(root, skill);
             if status == bundled::BundledStatus::Current && !force {
-                anyhow::bail!(
-                    "{} is already current (use --force to reinstall)",
-                    root.join(skill.name).join("SKILL.md").display()
-                );
+                continue;
             }
             let overwrite = force || status == bundled::BundledStatus::Outdated;
             let path = bundled::install(skill, root, overwrite)?;
@@ -1017,7 +1057,14 @@ fn bundled_command(
     Ok(())
 }
 
-fn suggest_command(cfg: &Config, prompt: &str, kind: &str, limit: usize, json: bool) -> Result<()> {
+fn suggest_command(
+    cfg: &Config,
+    prompt: &str,
+    kind: &str,
+    limit: usize,
+    context: &suggest::SuggestContext,
+    json: bool,
+) -> Result<()> {
     let kind = if kind.trim().eq_ignore_ascii_case("all") {
         None
     } else {
@@ -1030,13 +1077,14 @@ fn suggest_command(cfg: &Config, prompt: &str, kind: &str, limit: usize, json: b
     for warning in &report.warnings {
         eprintln!("warning: {warning}");
     }
-    let suggestions = suggest::rank(&report.assets, prompt, kind, limit);
+    let suggestions = suggest::rank_with_context(&report.assets, prompt, kind, context, limit);
     if json {
         #[derive(Serialize)]
         struct SuggestOut {
             name: String,
             kind: &'static str,
             score: i64,
+            confidence: &'static str,
             path: String,
             source: String,
             description: String,
@@ -1050,6 +1098,7 @@ fn suggest_command(cfg: &Config, prompt: &str, kind: &str, limit: usize, json: b
                     name: asset.name.clone(),
                     kind: asset.kind.as_str(),
                     score: suggestion.score,
+                    confidence: suggestion.confidence.as_str(),
                     path: asset.path.display().to_string(),
                     source: asset.source.clone(),
                     description: asset.description.clone(),
@@ -1067,8 +1116,9 @@ fn suggest_command(cfg: &Config, prompt: &str, kind: &str, limit: usize, json: b
     for suggestion in suggestions {
         let asset = &report.assets[suggestion.index];
         println!(
-            "{:<8}  {:<34}  {:>5}  {}",
+            "{:<8}  {:<10}  {:<34}  {:>5}  {}",
             asset.kind.as_str(),
+            suggestion.confidence.as_str(),
             truncate(&asset.name, 34),
             suggestion.score,
             asset.path.display()
@@ -1077,6 +1127,34 @@ fn suggest_command(cfg: &Config, prompt: &str, kind: &str, limit: usize, json: b
             println!("  matched: {}", suggestion.matched.join(", "));
         }
     }
+    Ok(())
+}
+
+fn instructions_command(integration: Option<&str>) -> Result<()> {
+    let integration = match integration {
+        Some(id) => Some(integrations::find(id).ok_or_else(|| {
+            anyhow::anyhow!("unknown integration `{id}` ({})", integrations::ids())
+        })?),
+        None => None,
+    };
+    let instruction_file = match integration {
+        Some(integration) if integration.id == "claude" => "CLAUDE.md",
+        Some(_) => "AGENTS.md",
+        None => "your agent's project instruction file (for example CLAUDE.md or AGENTS.md)",
+    };
+    let target = integration
+        .map(|integration| format!("{} ({})", integration.name, instruction_file))
+        .unwrap_or_else(|| instruction_file.to_string());
+    println!(
+        "## Skill discovery\n\n\
+         Before starting a task, run skill discovery so you use the workspace's best matching skills, agents, commands, and rules.\n\n\
+         Add this guidance to {target}:\n\n\
+         - Before any task, call the Arsenal MCP tool `suggest_skills` with the task prompt plus context: \
+         `languages`, `principles`, `paths`, and `changed: true` for uncommitted workspace changes. \
+         Without MCP, run `arsenal suggest \"<task>\" --changed --json` (and add `--language`, `--principle`, or `--path`).\n\
+         - Read the `confidence` of each match and use `high` or `medium` confidence results; ignore `low` matches unless nothing better fits.\n\
+         - Announce the skills you use before proceeding, and explain briefly why the top match fits the task."
+    );
     Ok(())
 }
 

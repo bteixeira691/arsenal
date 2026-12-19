@@ -223,13 +223,6 @@ pub fn lint(asset: &Asset, cfg: &LintCfg) -> Report {
             }
         }
         Kind::Rule => {
-            if asset
-                .fields
-                .get("globs")
-                .is_some_and(|globs| globs.trim().is_empty())
-            {
-                diagnostics.push(Diagnostic::warning("globs", "globs is present but empty"));
-            }
             if let Some(value) = asset.fields.get("alwaysApply")
                 && !matches!(value.trim(), "true" | "false")
             {
@@ -242,12 +235,155 @@ pub fn lint(asset: &Asset, cfg: &LintCfg) -> Report {
         _ => {}
     }
 
+    validate_languages(&asset.fields, &mut diagnostics);
+    validate_principles(&asset.fields, &mut diagnostics);
+    validate_tasks(&asset.fields, &mut diagnostics);
+    validate_globs(&asset.fields, &mut diagnostics);
+
     Report {
         diagnostics,
         errors: 0,
         warnings: 0,
     }
     .finish()
+}
+
+fn split_terms(value: &str) -> Vec<&str> {
+    value
+        .split(|c: char| c == ',' || c.is_whitespace())
+        .map(str::trim)
+        .filter(|term| !term.is_empty())
+        .collect()
+}
+
+fn validate_languages(
+    fields: &std::collections::BTreeMap<String, String>,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    for key in ["languages", "language"] {
+        let Some(value) = fields.get(key) else {
+            continue;
+        };
+        let terms = split_terms(value);
+        if terms.is_empty() {
+            diagnostics.push(Diagnostic::warning(
+                key,
+                format!("{key} is present but empty"),
+            ));
+            continue;
+        }
+        let mut seen = HashSet::new();
+        for term in terms {
+            if !crate::context::is_known_language(term) {
+                diagnostics.push(Diagnostic::warning(
+                    key,
+                    format!("unknown language `{term}`"),
+                ));
+            }
+            let canonical = crate::context::canonical_language(term);
+            if !seen.insert(canonical.clone()) {
+                diagnostics.push(Diagnostic::warning(
+                    key,
+                    format!("duplicate language `{canonical}`"),
+                ));
+            }
+        }
+    }
+}
+
+fn validate_principles(
+    fields: &std::collections::BTreeMap<String, String>,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    for key in ["principles", "principle"] {
+        let Some(value) = fields.get(key) else {
+            continue;
+        };
+        let terms = split_terms(value);
+        if terms.is_empty() {
+            diagnostics.push(Diagnostic::warning(
+                key,
+                format!("{key} is present but empty"),
+            ));
+            continue;
+        }
+        let mut seen = HashSet::new();
+        for term in terms {
+            if !crate::context::is_known_principle(term) {
+                diagnostics.push(Diagnostic::warning(
+                    key,
+                    format!("unknown principle `{term}`"),
+                ));
+            }
+            let canonical = crate::context::canonical_principle(term);
+            if !seen.insert(canonical.clone()) {
+                diagnostics.push(Diagnostic::warning(
+                    key,
+                    format!("duplicate principle `{canonical}`"),
+                ));
+            }
+        }
+    }
+}
+
+fn validate_tasks(
+    fields: &std::collections::BTreeMap<String, String>,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    for key in ["tasks", "task"] {
+        let Some(value) = fields.get(key) else {
+            continue;
+        };
+        let terms = split_terms(value);
+        if terms.is_empty() {
+            diagnostics.push(Diagnostic::warning(
+                key,
+                format!("{key} is present but empty"),
+            ));
+            continue;
+        }
+        let mut seen = HashSet::new();
+        for term in terms {
+            let normalized = term.to_lowercase();
+            if !seen.insert(normalized.clone()) {
+                diagnostics.push(Diagnostic::warning(
+                    key,
+                    format!("duplicate task `{normalized}`"),
+                ));
+            }
+        }
+    }
+}
+
+fn validate_globs(
+    fields: &std::collections::BTreeMap<String, String>,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    for key in ["applies_to", "globs"] {
+        let Some(value) = fields.get(key) else {
+            continue;
+        };
+        let patterns: Vec<&str> = value
+            .split(',')
+            .map(str::trim)
+            .filter(|pattern| !pattern.is_empty())
+            .collect();
+        if patterns.is_empty() {
+            diagnostics.push(Diagnostic::warning(
+                key,
+                format!("{key} is present but empty"),
+            ));
+            continue;
+        }
+        for pattern in patterns {
+            if !crate::context::glob_is_valid(pattern) {
+                diagnostics.push(Diagnostic::warning(
+                    key,
+                    format!("invalid glob pattern `{pattern}`"),
+                ));
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -383,6 +519,116 @@ mod tests {
                 .diagnostics
                 .iter()
                 .any(|d| d.field == "body" && d.severity == Severity::Error)
+        );
+    }
+
+    fn routed_skill() -> Asset {
+        let mut asset = asset(
+            Kind::Skill,
+            "demo-skill",
+            "Use when the demo needs a runbook",
+            "# Demo\n\nA sufficiently detailed body for the skill.",
+        );
+        asset.fields.insert("tags".into(), "rust, review".into());
+        asset
+    }
+
+    #[test]
+    fn valid_structured_routing_metadata_adds_no_diagnostics() {
+        let mut asset = routed_skill();
+        asset.fields.insert("languages".into(), "rust".into());
+        asset.fields.insert("tasks".into(), "review, audit".into());
+        asset.fields.insert("applies_to".into(), "**/*.rs".into());
+        let report = lint(&asset, &LintCfg::default());
+        assert!(
+            report.diagnostics.iter().all(|d| !matches!(
+                d.field.as_str(),
+                "language"
+                    | "languages"
+                    | "principle"
+                    | "principles"
+                    | "task"
+                    | "tasks"
+                    | "applies_to"
+                    | "globs"
+            )),
+            "{:?}",
+            report.diagnostics
+        );
+    }
+
+    #[test]
+    fn unknown_language_and_principle_warn() {
+        let mut asset = routed_skill();
+        asset
+            .fields
+            .insert("language".into(), "zzz-not-a-language".into());
+        asset
+            .fields
+            .insert("principle".into(), "zzz-not-a-principle".into());
+        let report = lint(&asset, &LintCfg::default());
+        assert_eq!(report.errors, 0);
+        assert!(
+            report
+                .diagnostics
+                .iter()
+                .any(|d| d.field == "language"
+                    && d.message == "unknown language `zzz-not-a-language`")
+        );
+        assert!(
+            report.diagnostics.iter().any(|d| d.field == "principle"
+                && d.message == "unknown principle `zzz-not-a-principle`")
+        );
+    }
+
+    #[test]
+    fn duplicate_language_principle_and_task_warn() {
+        let mut asset = routed_skill();
+        asset.fields.insert("languages".into(), "RUST, rust".into());
+        asset
+            .fields
+            .insert("principles".into(), "KISS, kiss".into());
+        asset.fields.insert("tasks".into(), "Review, review".into());
+        let report = lint(&asset, &LintCfg::default());
+        assert_eq!(report.errors, 0);
+        assert!(
+            report
+                .diagnostics
+                .iter()
+                .any(|d| d.field == "languages" && d.message.starts_with("duplicate language"))
+        );
+        assert!(
+            report
+                .diagnostics
+                .iter()
+                .any(|d| d.field == "principles" && d.message.starts_with("duplicate principle"))
+        );
+        assert!(
+            report
+                .diagnostics
+                .iter()
+                .any(|d| d.field == "tasks" && d.message == "duplicate task `review`")
+        );
+    }
+
+    #[test]
+    fn invalid_and_empty_globs_warn_without_error() {
+        let mut asset = routed_skill();
+        asset.fields.insert("applies_to".into(), "[".into());
+        asset.fields.insert("globs".into(), String::new());
+        let report = lint(&asset, &LintCfg::default());
+        assert_eq!(report.errors, 0);
+        assert!(
+            report
+                .diagnostics
+                .iter()
+                .any(|d| d.field == "applies_to" && d.message == "invalid glob pattern `[`")
+        );
+        assert!(
+            report
+                .diagnostics
+                .iter()
+                .any(|d| d.field == "globs" && d.message == "globs is present but empty")
         );
     }
 }

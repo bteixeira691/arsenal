@@ -137,6 +137,208 @@ fn write_bundle(root: &Path, dir: &str, skill: &str, reference: &str) -> PathBuf
     bundle.join("SKILL.md")
 }
 
+fn write_context_skill(root: &Path, name: &str, description: &str, metadata: &str) {
+    let dir = root.join(name);
+    fs::create_dir_all(&dir).expect("create skill dir");
+    let document = format!(
+        "---\nname: {name}\ndescription: {description}\n{metadata}---\n\n# {name}\n\nReview the workspace carefully and report actionable findings.\n"
+    );
+    fs::write(dir.join("SKILL.md"), document).expect("write SKILL.md");
+}
+
+fn setup_context_skills(sb: &Sandbox) -> PathBuf {
+    let skills_root = sb.root().join("skills");
+    let config = format!(
+        "[[sources]]\nkind = \"skill\"\npath = {}\n",
+        toml_path(&skills_root)
+    );
+    fs::write(sb.config_path(), config).unwrap();
+    write_context_skill(
+        &skills_root,
+        "code-review",
+        "Review code for bugs and general quality",
+        "",
+    );
+    write_context_skill(
+        &skills_root,
+        "rust-security-review",
+        "Review Rust code for security vulnerabilities and unsafe API misuse",
+        "languages: [rust]\nprinciples: [security]\ntasks: [review]\napplies_to: [\"**/*.rs\"]\n",
+    );
+    write_context_skill(
+        &skills_root,
+        "rust-performance-review",
+        "Review Rust code for performance bottlenecks and hot paths",
+        "languages: [rust]\nprinciples: [performance]\ntasks: [review]\napplies_to: [\"**/*.rs\"]\n",
+    );
+    write_context_skill(
+        &skills_root,
+        "python-review",
+        "Review Python code for security and quality issues",
+        "languages: [python]\nprinciples: [security]\ntasks: [review]\napplies_to: [\"**/*.py\"]\n",
+    );
+    skills_root
+}
+
+fn matched_strings(item: &Value) -> Vec<&str> {
+    item["matched"]
+        .as_array()
+        .expect("matched array")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect()
+}
+
+#[test]
+fn suggest_context_ranks_language_principle_and_paths() {
+    let sb = Sandbox::new();
+    setup_context_skills(&sb);
+
+    let ranked = sb.json(&[
+        "suggest",
+        "review",
+        "my",
+        "code",
+        "--language",
+        "rust",
+        "--principle",
+        "security",
+        "--path",
+        "src/lib.rs",
+        "--json",
+    ]);
+    let items = ranked.as_array().expect("suggest array");
+    assert_eq!(items[0]["name"], "rust-security-review", "{items:?}");
+    assert_eq!(items[0]["confidence"], "high");
+    let matched = matched_strings(&items[0]);
+    for prefix in ["language:", "principle:", "glob:", "task:"] {
+        assert!(
+            matched.iter().any(|reason| reason.starts_with(prefix)),
+            "missing {prefix} in {matched:?}"
+        );
+    }
+    assert!(matched.contains(&"language:rust"), "{matched:?}");
+    assert!(matched.contains(&"principle:security"), "{matched:?}");
+    assert!(
+        items.iter().all(|item| item["name"] != "python-review"),
+        "python skill must be excluded for rust context: {items:?}"
+    );
+    let generic = items.last().expect("generic fallback");
+    assert_eq!(generic["name"], "code-review");
+    assert_eq!(generic["confidence"], "low");
+    assert!(
+        matched_strings(generic).contains(&"fallback:generic"),
+        "{generic:?}"
+    );
+
+    let perf = sb.json(&[
+        "suggest",
+        "review",
+        "my",
+        "code",
+        "--language",
+        "rust",
+        "--principle",
+        "performance",
+        "--json",
+    ]);
+    let perf_items = perf.as_array().unwrap();
+    assert_eq!(perf_items[0]["name"], "rust-performance-review");
+    assert_eq!(perf_items[0]["confidence"], "high");
+    assert!(matched_strings(&perf_items[0]).contains(&"principle:performance"));
+
+    let python = sb.json(&[
+        "suggest",
+        "review",
+        "my",
+        "code",
+        "--path",
+        "src/app.py",
+        "--principle",
+        "security",
+        "--json",
+    ]);
+    let python_items = python.as_array().unwrap();
+    assert_eq!(python_items[0]["name"], "python-review");
+    assert_eq!(python_items[0]["confidence"], "high");
+    assert!(
+        matched_strings(&python_items[0]).contains(&"language:python"),
+        "{:?}",
+        python_items[0]
+    );
+}
+
+#[test]
+fn suggest_changed_detects_git_workspace_language() {
+    let sb = Sandbox::new();
+    setup_context_skills(&sb);
+    let status = Command::new("git")
+        .arg("init")
+        .current_dir(sb.root())
+        .output()
+        .expect("run git init");
+    assert!(
+        status.status.success(),
+        "git init failed: {}",
+        String::from_utf8_lossy(&status.stderr)
+    );
+    let source = sb.root().join("src");
+    fs::create_dir_all(&source).unwrap();
+    fs::write(source.join("lib.rs"), "pub fn review() {}\n").unwrap();
+
+    let ranked = sb.json(&[
+        "suggest",
+        "review",
+        "rust",
+        "security",
+        "--changed",
+        "--json",
+    ]);
+    let items = ranked.as_array().expect("suggest array");
+    let top = items
+        .iter()
+        .find(|item| item["name"] == "rust-security-review")
+        .unwrap_or_else(|| panic!("rust skill missing from changed context: {items:?}"));
+    assert_eq!(top["confidence"], "high");
+    let matched = matched_strings(top);
+    assert!(matched.contains(&"language:rust"), "{matched:?}");
+    assert!(
+        matched.iter().any(|reason| reason.starts_with("glob:")),
+        "{matched:?}"
+    );
+    assert!(
+        items.iter().all(|item| item["name"] != "python-review"),
+        "python skill must be excluded for changed rust workspace: {items:?}"
+    );
+}
+
+#[test]
+fn instructions_tailors_integration_hint() {
+    let sb = Sandbox::new();
+
+    let claude = stdout(&sb.run_ok(&["instructions", "--integration", "claude"]));
+    assert!(claude.contains("discovery"), "{claude}");
+    assert!(claude.contains("suggest_skills"), "{claude}");
+    assert!(claude.contains("CLAUDE.md"), "{claude}");
+    assert!(claude.to_lowercase().contains("confidence"), "{claude}");
+    assert!(
+        claude.contains("high") && claude.contains("medium"),
+        "{claude}"
+    );
+
+    let omp = stdout(&sb.run_ok(&["instructions", "--integration", "omp"]));
+    assert!(omp.contains("AGENTS.md"), "{omp}");
+
+    let generic = stdout(&sb.run_ok(&["instructions"]));
+    assert!(generic.contains("discovery"), "{generic}");
+    assert!(generic.contains("instruction file"), "{generic}");
+
+    let invalid = sb.run_fail(&["instructions", "--integration", "nope"]);
+    let error = stderr(&invalid);
+    assert!(error.contains("unknown integration"), "{error}");
+    assert!(error.contains("claude"), "{error}");
+}
+
 #[test]
 fn suggest_ranks_exact_synonyms_and_filters() {
     let sb = Sandbox::new();
@@ -586,21 +788,39 @@ fn duplicates_have_whole_bundle_behavior_and_sync_lifecycle() {
 #[test]
 fn bundled_lifecycle_reports_outdated_installs_and_respects_current_force() {
     let sb = Sandbox::new();
-    let repo_skill = Path::new(env!("CARGO_MANIFEST_DIR")).join("skills/discovery-skills/SKILL.md");
-    let embedded = fs::read_to_string(&repo_skill).expect("read repo bundled skill");
+    let repo_skills = Path::new(env!("CARGO_MANIFEST_DIR")).join("skills");
+    let embedded = fs::read_to_string(repo_skills.join("discovery-skills/SKILL.md"))
+        .expect("read repo bundled skill");
+    let creator_embedded = fs::read_to_string(repo_skills.join("skill-creator/SKILL.md"))
+        .expect("read repo skill creator");
     let pi_root = sb.home().join(".pi/agent/skills");
     let stale_path = pi_root.join("discovery-skills/SKILL.md");
+    let creator_path = pi_root.join("skill-creator/SKILL.md");
     fs::create_dir_all(stale_path.parent().unwrap()).unwrap();
     fs::write(&stale_path, "stale bundled skill\n").unwrap();
 
     let listed = sb.json(&["bundled", "--list", "--json"]);
     let list = listed.as_array().unwrap();
-    let pi = list
+    let pi_entries: Vec<_> = list
         .iter()
-        .find(|item| item["integration"] == "Pi")
-        .expect("Pi destination");
-    assert_eq!(pi["status"], "outdated");
-    assert_eq!(Path::new(pi["path"].as_str().unwrap()), pi_root.as_path());
+        .filter(|item| item["integration"] == "Pi")
+        .collect();
+    assert_eq!(pi_entries.len(), 2, "{listed}");
+    let pi_discovery = pi_entries
+        .iter()
+        .find(|item| item["name"] == "discovery-skills")
+        .expect("Pi discovery-skills entry");
+    assert_eq!(pi_discovery["status"], "outdated");
+    assert_eq!(
+        Path::new(pi_discovery["path"].as_str().unwrap()),
+        pi_root.as_path()
+    );
+    let pi_creator = pi_entries
+        .iter()
+        .find(|item| item["name"] == "skill-creator")
+        .expect("Pi skill-creator entry");
+    assert_eq!(pi_creator["status"], "missing");
+    assert_eq!(pi_creator["root"], "~/.pi/agent/skills");
     let codex = list
         .iter()
         .find(|item| item["integration"] == "Codex")
@@ -609,13 +829,25 @@ fn bundled_lifecycle_reports_outdated_installs_and_respects_current_force() {
 
     let installed = sb.json(&["bundled", "--integration", "pi", "--json"]);
     let entries = installed.as_array().unwrap();
-    assert_eq!(entries.len(), 1);
-    assert_eq!(entries[0]["name"], "discovery-skills");
+    assert_eq!(entries.len(), 2, "{installed}");
+    let discovery = entries
+        .iter()
+        .find(|item| item["name"] == "discovery-skills")
+        .expect("installed discovery-skills");
     assert_eq!(
-        Path::new(entries[0]["path"].as_str().unwrap()),
+        Path::new(discovery["path"].as_str().unwrap()),
         stale_path.as_path()
     );
+    let creator = entries
+        .iter()
+        .find(|item| item["name"] == "skill-creator")
+        .expect("installed skill-creator");
+    assert_eq!(
+        Path::new(creator["path"].as_str().unwrap()),
+        creator_path.as_path()
+    );
     assert_eq!(fs::read_to_string(&stale_path).unwrap(), embedded);
+    assert_eq!(fs::read_to_string(&creator_path).unwrap(), creator_embedded);
 
     let again = sb.run_fail(&["bundled", "--integration", "pi", "--json"]);
     assert!(
@@ -624,10 +856,12 @@ fn bundled_lifecycle_reports_outdated_installs_and_respects_current_force() {
         stderr(&again)
     );
     assert_eq!(fs::read_to_string(&stale_path).unwrap(), embedded);
+    assert_eq!(fs::read_to_string(&creator_path).unwrap(), creator_embedded);
 
     let forced = sb.json(&["bundled", "--integration", "pi", "--force", "--json"]);
-    assert_eq!(forced.as_array().unwrap().len(), 1);
+    assert_eq!(forced.as_array().unwrap().len(), 2, "{forced}");
     assert_eq!(fs::read_to_string(&stale_path).unwrap(), embedded);
+    assert_eq!(fs::read_to_string(&creator_path).unwrap(), creator_embedded);
 }
 
 #[test]

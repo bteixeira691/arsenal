@@ -1578,7 +1578,7 @@ fn bundled_modal(f: &mut Frame, area: Rect, app: &App, theme: &ResolvedTheme) {
         .border_type(BorderType::Rounded)
         .border_style(Style::new().fg(theme.accent))
         .title(Span::styled(
-            " Install bundled skill ",
+            " Install bundled skills ",
             Style::new().fg(theme.accent).add_modifier(Modifier::BOLD),
         ));
     let inner = block.inner(rect);
@@ -1586,7 +1586,7 @@ fn bundled_modal(f: &mut Frame, area: Rect, app: &App, theme: &ResolvedTheme) {
 
     let mut lines: Vec<Line<'static>> = vec![
         Line::from(Span::styled(
-            "Choose an integration for discovery-skills:",
+            "Choose an integration for bundled skills:",
             Style::new().fg(Color::Reset).add_modifier(Modifier::BOLD),
         )),
         Line::from(""),
@@ -2009,7 +2009,7 @@ fn help_modal(f: &mut Frame, area: Rect, app: &mut App, theme: &ResolvedTheme) {
         ":content <on|off>  include document bodies in search",
         ":edit  :delete  :yank  :reveal  :rescan  :config  :warnings  :quit",
         ":inline            edit the selected document in-app",
-        ":suggest <prompt>  rank matching assets for a prompt",
+        ":suggest [options] <prompt>  rank matching assets for a prompt",
         ":duplicates        list duplicate asset groups",
         ":sync [asset]      copy an asset into its other visible roots",
     ] {
@@ -2534,13 +2534,10 @@ mod tests {
         let current = dir.path().join("current-skills");
         let outdated = dir.path().join("outdated-skills");
         let missing = dir.path().join("missing-skills");
-        fs::create_dir_all(current.join(SKILLS[0].name)).unwrap();
-        fs::write(
-            current.join(SKILLS[0].name).join("SKILL.md"),
-            SKILLS[0].content,
-        )
-        .unwrap();
-        fs::create_dir_all(outdated.join(SKILLS[0].name)).unwrap();
+        for skill in SKILLS {
+            bundled::install(skill, &current, false).unwrap();
+            bundled::install(skill, &outdated, false).unwrap();
+        }
         fs::write(
             outdated.join(SKILLS[0].name).join("SKILL.md"),
             "old content",
@@ -2551,7 +2548,7 @@ mod tests {
             integration,
             root: root.to_string(),
             exists: path.is_dir(),
-            status: bundled::destination_status(&path, &SKILLS[0]),
+            status: bundled::destination_bundle_status(&path),
             path,
         };
         let destinations = vec![
@@ -2571,9 +2568,9 @@ mod tests {
         });
         app.mode = Mode::Bundled;
         let screen = render(&mut app, 100, 30);
-        assert!(screen.contains("Install bundled skill"), "{screen}");
+        assert!(screen.contains("Install bundled skills"), "{screen}");
         assert!(
-            screen.contains("Choose an integration for discovery-skills:"),
+            screen.contains("Choose an integration for bundled skills:"),
             "{screen}"
         );
         assert!(

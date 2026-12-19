@@ -241,6 +241,168 @@ fn skill_document(name: &str, description: &str) -> String {
     )
 }
 
+fn write_skill_document(root: &Path, name: &str, description: &str, metadata: &str) {
+    let dir = root.join(name);
+    fs::create_dir_all(&dir).unwrap();
+    let document = format!(
+        "---\nname: {name}\ndescription: {description}\n{metadata}---\n\n# {name}\n\nReview the workspace carefully and report actionable findings.\n"
+    );
+    fs::write(dir.join("SKILL.md"), document).unwrap();
+}
+
+#[test]
+fn suggest_skills_context_ranks_language_and_principles() {
+    let directory = tempfile::tempdir().unwrap();
+    let skills = directory.path().join("skills");
+    fs::create_dir_all(&skills).unwrap();
+    write_skill_document(
+        &skills,
+        "code-review",
+        "Review code for bugs and general quality",
+        "",
+    );
+    write_skill_document(
+        &skills,
+        "rust-security-review",
+        "Review Rust code for security vulnerabilities and unsafe API misuse",
+        "languages: [rust]\nprinciples: [security]\ntasks: [review]\napplies_to: [\"**/*.rs\"]\n",
+    );
+    write_skill_document(
+        &skills,
+        "rust-performance-review",
+        "Review Rust code for performance bottlenecks and hot paths",
+        "languages: [rust]\nprinciples: [performance]\ntasks: [review]\napplies_to: [\"**/*.rs\"]\n",
+    );
+    write_skill_document(
+        &skills,
+        "python-review",
+        "Review Python code for security and quality issues",
+        "languages: [python]\nprinciples: [security]\ntasks: [review]\napplies_to: [\"**/*.py\"]\n",
+    );
+    let mut mcp = Mcp::start(&directory.path().join("config.toml"), &skills);
+
+    let ranked = mcp.tool(
+        1,
+        "suggest_skills",
+        json!({
+            "prompt": "review my code",
+            "languages": ["rust"],
+            "principles": ["security"],
+            "paths": ["src/lib.rs"]
+        }),
+    );
+    let results = ranked["results"].as_array().expect("results array");
+    assert_eq!(results[0]["asset"]["name"], json!("rust-security-review"));
+    assert_eq!(results[0]["confidence"], json!("high"));
+    let matched: Vec<&str> = results[0]["matched"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    for prefix in ["language:", "principle:", "glob:", "task:"] {
+        assert!(
+            matched.iter().any(|reason| reason.starts_with(prefix)),
+            "missing {prefix} in {matched:?}"
+        );
+    }
+    assert!(
+        results
+            .iter()
+            .all(|item| item["asset"]["name"] != json!("python-review")),
+        "python skill must be excluded: {results:?}"
+    );
+    let generic = results.last().expect("generic fallback");
+    assert_eq!(generic["asset"]["name"], json!("code-review"));
+    assert_eq!(generic["confidence"], json!("low"));
+    assert!(
+        generic["matched"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|reason| reason == "fallback:generic"),
+        "{generic}"
+    );
+    assert_eq!(ranked["best_confidence"], json!("high"));
+    assert_eq!(ranked["confident"], json!(true));
+    assert_eq!(ranked["context"]["languages"], json!(["rust"]));
+    assert_eq!(ranked["context"]["principles"], json!(["security"]));
+    assert_eq!(ranked["context"]["paths"], json!(["src/lib.rs"]));
+
+    let performance = mcp.tool(
+        2,
+        "suggest_skills",
+        json!({
+            "prompt": "review my code",
+            "languages": ["rust"],
+            "principles": ["performance"]
+        }),
+    );
+    assert_eq!(
+        performance["results"][0]["asset"]["name"],
+        json!("rust-performance-review")
+    );
+    assert_eq!(performance["results"][0]["confidence"], json!("high"));
+
+    let detected = mcp.tool(
+        3,
+        "suggest_skills",
+        json!({
+            "prompt": "review my code",
+            "paths": ["src/lib.rs"]
+        }),
+    );
+    assert_eq!(detected["context"]["languages"], json!(["rust"]));
+    assert_eq!(detected["context"]["paths"], json!(["src/lib.rs"]));
+    assert!(mcp.close().status.success());
+
+    let second = tempfile::tempdir().unwrap();
+    let second_skills = second.path().join("skills");
+    fs::create_dir_all(&second_skills).unwrap();
+    write_skill_document(
+        &second_skills,
+        "code-review",
+        "Review code for bugs and general quality",
+        "",
+    );
+    write_skill_document(
+        &second_skills,
+        "rust-security-review",
+        "Review Rust code for security vulnerabilities and unsafe API misuse",
+        "languages: [rust]\nprinciples: [security]\ntasks: [review]\napplies_to: [\"**/*.rs\"]\n",
+    );
+    write_skill_document(
+        &second_skills,
+        "rust-performance-review",
+        "Review Rust code for performance bottlenecks and hot paths",
+        "languages: [rust]\nprinciples: [performance]\ntasks: [review]\napplies_to: [\"**/*.rs\"]\n",
+    );
+    let mut mcp = Mcp::start(&second.path().join("config.toml"), &second_skills);
+    let python = mcp.tool(
+        1,
+        "suggest_skills",
+        json!({
+            "prompt": "review my code",
+            "languages": ["python"]
+        }),
+    );
+    let python_results = python["results"].as_array().unwrap();
+    assert_eq!(python_results.len(), 1, "{python}");
+    assert_eq!(python_results[0]["asset"]["name"], json!("code-review"));
+    assert_eq!(python_results[0]["confidence"], json!("low"));
+    assert!(
+        python_results[0]["matched"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|reason| reason == "fallback:generic")
+    );
+    assert_eq!(python["best_confidence"], json!("low"));
+    assert_eq!(python["confident"], json!(false));
+    assert_eq!(python["context"]["languages"], json!(["python"]));
+    assert!(mcp.close().status.success());
+}
+
 #[test]
 fn suggest_skills_ranks_matches() {
     let directory = tempfile::tempdir().unwrap();
@@ -589,6 +751,7 @@ fn server_health_reports_bundled_skills() {
     let health = mcp.tool(1, "server_health", json!({}));
     assert_eq!(health["status"], json!("ok"));
     let bundled = health["bundled_skills"].as_array().unwrap();
+    assert_eq!(bundled.len(), 2, "{health}");
     let discovery = bundled
         .iter()
         .find(|skill| skill["name"] == json!("discovery-skills"))
@@ -607,6 +770,23 @@ fn server_health_reports_bundled_skills() {
             .starts_with(&home.canonicalize().unwrap().display().to_string())
     );
     assert!(installations.iter().all(|entry| {
+        matches!(
+            entry["status"].as_str(),
+            Some("missing" | "current" | "outdated")
+        )
+    }));
+    let creator = bundled
+        .iter()
+        .find(|skill| skill["name"] == json!("skill-creator"))
+        .expect("skill-creator entry");
+    let creator_installations = creator["installations"].as_array().unwrap();
+    let creator_omp = creator_installations
+        .iter()
+        .find(|entry| entry["integration"] == json!("OMP"))
+        .expect("OMP skill-creator installation entry");
+    assert_eq!(creator_omp["root"], json!("~/.omp/agent/skills"));
+    assert_eq!(creator_omp["status"], json!("missing"));
+    assert!(creator_installations.iter().all(|entry| {
         matches!(
             entry["status"].as_str(),
             Some("missing" | "current" | "outdated")
@@ -716,6 +896,8 @@ fn install_bundled_skill_adds_source_and_updates_bundled_files() {
     assert_eq!(installed["integration"], json!("Pi"));
     assert_eq!(installed["root"], json!("~/.pi/agent/skills"));
     assert_eq!(installed["source_added"], json!(true));
+    let installed_skills = installed["skills"].as_array().unwrap();
+    assert_eq!(installed_skills.len(), 2, "{installed}");
     let skill = &installed["skills"][0];
     assert_eq!(skill["name"], json!("discovery-skills"));
     assert_eq!(skill["status_before"], json!("missing"));
@@ -728,6 +910,19 @@ fn install_bundled_skill_adds_source_and_updates_bundled_files() {
     assert!(path.is_file());
     let original = fs::read_to_string(path).unwrap();
     assert!(!original.is_empty());
+    let creator = installed_skills
+        .iter()
+        .find(|skill| skill["name"] == json!("skill-creator"))
+        .expect("installed skill-creator");
+    assert_eq!(creator["status_before"], json!("missing"));
+    assert_eq!(creator["status_after"], json!("current"));
+    let creator_path = Path::new(creator["path"].as_str().unwrap());
+    assert_eq!(
+        creator_path,
+        home.join(".pi/agent/skills/skill-creator/SKILL.md")
+    );
+    assert!(creator_path.is_file());
+    assert!(!fs::read_to_string(creator_path).unwrap().is_empty());
     let overlay = config_path.with_file_name("config.sources.toml");
     let overlay_text = fs::read_to_string(&overlay).unwrap();
     assert!(
@@ -748,8 +943,17 @@ fn install_bundled_skill_adds_source_and_updates_bundled_files() {
 
     let skipped = mcp.tool(5, "install_bundled_skill", json!({ "integration": "pi" }));
     assert_eq!(skipped["source_added"], json!(false));
+    assert_eq!(skipped["skills"].as_array().unwrap().len(), 2);
     assert_eq!(skipped["skills"][0]["status_before"], json!("current"));
     assert_eq!(skipped["skills"][0]["status_after"], json!("current"));
+    let skipped_creator = skipped["skills"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|skill| skill["name"] == json!("skill-creator"))
+        .expect("skipped skill-creator");
+    assert_eq!(skipped_creator["status_before"], json!("current"));
+    assert_eq!(skipped_creator["status_after"], json!("current"));
     let source_count = mcp.tool(6, "list_sources", json!({}))["sources"]
         .as_array()
         .unwrap()
@@ -761,8 +965,17 @@ fn install_bundled_skill_adds_source_and_updates_bundled_files() {
     fs::write(path, "stale bundled skill").unwrap();
     let updated = mcp.tool(7, "install_bundled_skill", json!({ "integration": "pi" }));
     assert_eq!(updated["source_added"], json!(false));
+    assert_eq!(updated["skills"].as_array().unwrap().len(), 2);
     assert_eq!(updated["skills"][0]["status_before"], json!("outdated"));
     assert_eq!(updated["skills"][0]["status_after"], json!("current"));
+    let updated_creator = updated["skills"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|skill| skill["name"] == json!("skill-creator"))
+        .expect("updated skill-creator");
+    assert_eq!(updated_creator["status_before"], json!("current"));
+    assert_eq!(updated_creator["status_after"], json!("current"));
     assert_eq!(fs::read_to_string(path).unwrap(), original);
 
     let current_mtime = fs::metadata(path).unwrap().modified().unwrap();
@@ -772,6 +985,7 @@ fn install_bundled_skill_adds_source_and_updates_bundled_files() {
         "install_bundled_skill",
         json!({ "integration": "pi", "force": true }),
     );
+    assert_eq!(forced["skills"].as_array().unwrap().len(), 2);
     assert_eq!(forced["skills"][0]["status_before"], json!("current"));
     assert_eq!(forced["skills"][0]["status_after"], json!("current"));
     let forced_mtime = fs::metadata(path).unwrap().modified().unwrap();

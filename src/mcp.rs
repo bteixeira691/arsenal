@@ -22,6 +22,7 @@ use crate::ai;
 use crate::asset::{self, Asset, Kind};
 use crate::bundled;
 use crate::config::{self, Config, Source};
+use crate::context;
 use crate::history;
 use crate::install;
 use crate::integrations;
@@ -219,7 +220,7 @@ impl Server {
                  Use list_assets to discover assets and read_asset to inspect one. Use create_asset, write_asset, \
                  install_asset, and delete_asset to change them. lint_asset validates an asset; list_versions, \
                  diff_version, and restore_version operate on snapshots; export_asset and import_asset move bundles; \
-                 suggest_skills ranks assets for a prompt; list_duplicates finds identical assets and sync_asset copies \
+                 suggest_skills ranks assets for a prompt with optional language, principle, and path context and reports match confidence; list_duplicates finds identical assets and sync_asset copies \
                  one into other configured roots; install_bundled_skill installs Arsenal's bundled skills into a \
                  documented integration root and configures it as a source; test_asset and list_test_runs record model telemetry. Writes are \
                  restricted to configured sources; deletes move assets to the trash unless purge is true. Configuration: {}",
@@ -715,9 +716,31 @@ impl Server {
         let prompt = required_str(args, "prompt")?;
         let kind = optional_kind(args)?;
         let limit = optional_usize(args, "limit")?.unwrap_or(5).clamp(1, 50);
+        let languages = optional_string_array(args, "languages")?;
+        let principles = optional_string_array(args, "principles")?;
+        let paths: Vec<PathBuf> = optional_string_array(args, "paths")?
+            .into_iter()
+            .map(PathBuf::from)
+            .collect();
+        let changed = optional_bool(args, "changed")?.unwrap_or(false);
+        let cwd = std::env::current_dir().map_err(|error| ToolError::Failed(error.to_string()))?;
+        let context = context::resolve(
+            &cwd,
+            &context::ContextRequest {
+                languages,
+                principles,
+                paths,
+                changed,
+            },
+        );
         let assets = self.scan();
-        let ranked = suggest::rank(&assets, &prompt, kind, 50);
+        let ranked = suggest::rank_with_context(&assets, &prompt, kind, &context, 50);
         let total = ranked.len();
+        let best_confidence = ranked
+            .first()
+            .map(|suggestion| suggestion.confidence.as_str())
+            .unwrap_or("none");
+        let confident = matches!(best_confidence, "high" | "medium");
         let results: Vec<Value> = ranked
             .into_iter()
             .take(limit)
@@ -725,13 +748,25 @@ impl Server {
                 json!({
                     "asset": asset_summary(&assets[suggestion.index]),
                     "score": suggestion.score,
-                    "matched": suggestion.matched
+                    "matched": suggestion.matched,
+                    "confidence": suggestion.confidence.as_str()
                 })
             })
             .collect();
         Ok(json!({
             "results": results,
-            "total": total
+            "total": total,
+            "context": {
+                "languages": context.languages,
+                "principles": context.principles,
+                "paths": context
+                    .paths
+                    .iter()
+                    .map(|path| path.display().to_string())
+                    .collect::<Vec<_>>()
+            },
+            "best_confidence": best_confidence,
+            "confident": confident
         }))
     }
 
@@ -1723,7 +1758,7 @@ fn tools() -> Vec<Value> {
         json!({
             "name": "suggest_skills",
             "title": "Suggest skills",
-            "description": "Rank assets by relevance to a prompt using the same matching rules as the CLI suggest command.",
+            "description": "Rank assets by relevance to a prompt using the same matching rules as the CLI suggest command. Optional language, principle, path, and changed-workspace context boosts contextually relevant assets and reports per-result confidence (high, medium, low) plus the best confidence for the top match.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1737,6 +1772,26 @@ fn tools() -> Vec<Value> {
                         "minimum": 1,
                         "maximum": 50,
                         "default": 5
+                    },
+                    "languages": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Workspace language context, e.g. rust, python, typescript"
+                    },
+                    "principles": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Principles to prioritize, e.g. security, performance, testing"
+                    },
+                    "paths": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Workspace files or directories; languages are inferred from extensions"
+                    },
+                    "changed": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Add changed files from the current git workspace to path context"
                     }
                 },
                 "required": ["prompt"],
@@ -1865,6 +1920,23 @@ fn optional_kind(args: &Value) -> std::result::Result<Option<Kind>, ToolError> {
 
 fn required_kind(args: &Value) -> std::result::Result<Kind, ToolError> {
     optional_kind(args)?.ok_or_else(|| ToolError::invalid("`kind` is required"))
+}
+
+fn optional_string_array(args: &Value, key: &str) -> std::result::Result<Vec<String>, ToolError> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(Value::Array(items)) => items
+            .iter()
+            .map(|item| {
+                item.as_str().map(str::to_string).ok_or_else(|| {
+                    ToolError::invalid(format!("`{key}` must be an array of strings"))
+                })
+            })
+            .collect(),
+        Some(_) => Err(ToolError::invalid(format!(
+            "`{key}` must be an array of strings"
+        ))),
+    }
 }
 
 fn optional_str(args: &Value, key: &str) -> std::result::Result<Option<String>, ToolError> {

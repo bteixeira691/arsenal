@@ -62,7 +62,10 @@ arsenal list --json | jq                 # scriptable, no TUI
 arsenal install https://github.com/anthropics/skills/tree/main/skills/pdf
 arsenal remove pdf                       # move an asset to the trash
 arsenal suggest "deploy a service"       # rank skills for a prompt
+arsenal suggest "review my code" --changed --principle security --json
+arsenal instructions --integration claude  # print harness routing snippet
 arsenal new skill incident-runbook --description "Incident response"
+
 arsenal duplicates                       # find identical assets
 arsenal sync incident-runbook --integration claude --dry-run
 arsenal sources prune --dry-run          # preview removing missing integration roots
@@ -75,23 +78,41 @@ Inside the TUI, `:suggest deploy a service` opens the same ranking in a picker.
 On first launch Arsenal writes a commented configuration to
 `~/.config/arsenal/config.toml` and scans the conventional source roots.
 
-## Bundled skill
+## Examples
 
-This repository ships [`skills/discovery-skills`](skills/discovery-skills/SKILL.md),
-a meta-skill that routes each prompt to the installed skills that improve the
-result. The skill is embedded in the Arsenal binary: on first launch Arsenal
-opens an integration picker so you can install it into OMP, Claude Code,
-OpenCode, Codex, Pi, Gemini CLI, or Agents. Reopen the picker anytime with
-`:bundled` or `arsenal setup`, or install from the shell:
+[`examples/`](examples/README.md) contains usage guides with Pele-compatible
+Mermaid diagrams for single-repository and multi-repository setups, running the
+MCP server, creating a skill over MCP, and discovering skills with
+language/principle context.
+
+## Bundled skills
+
+This repository ships two embedded skills:
+
+- [`skills/discovery-skills`](skills/discovery-skills/SKILL.md) routes each
+  prompt to the installed skills that improve the result, using the task plus
+  workspace context (languages, principles, and changed or referenced files).
+- [`skills/skill-creator`](skills/skill-creator/SKILL.md) guides agents to
+  create and maintain skills with Arsenal's MCP server tools (`list_assets`,
+  `read_asset`, `create_asset`, `write_asset`, `lint_asset`, `test_asset`,
+  `list_versions`, `diff_version`, `restore_version`, `sync_asset`,
+  `list_duplicates`, `export_asset`, and `import_asset`) or the CLI fallback
+  (`arsenal new`, `edit`, `lint`, `sync`).
+
+Both skills are embedded in the Arsenal binary: on first launch Arsenal opens
+an integration picker so you can install them into OMP, Claude Code, OpenCode,
+Codex, Pi, Gemini CLI, or Agents. Reopen the picker anytime with `:bundled` or
+`arsenal setup`, or install from the shell:
 
 ```mermaid
 flowchart TD
     A["First run · arsenal setup · :bundled"] --> B["Choose integration: OMP, Claude Code, OpenCode, Codex, Pi, Gemini CLI, Agents"]
-    B --> C["Install discovery-skills into the chosen skills root"]
+    B --> C["Install discovery-skills and skill-creator into the chosen skills root"]
     C --> D["Agent receives a user prompt"]
-    D --> E["Rank installed assets with suggest_skills · arsenal suggest · harness skill catalog"]
-    E -->|matches| F["Read matched skill via skill://NAME and follow it"]
-    E -->|no match| G["Answer without a skill"]
+    D --> E["Gather context: task, languages, principles, changed/open files"]
+    E --> F["Rank installed assets with context-aware suggest_skills · arsenal suggest · harness catalog"]
+    F -->|high or medium confidence| G["Read matched skill via skill://NAME and follow it"]
+    F -->|no confident match| H["Answer without a skill"]
 ```
 
 ```sh
@@ -100,22 +121,47 @@ arsenal bundled --integration pi --integration codex
 arsenal bundled --integration all
 arsenal bundled --integration pi --force
 arsenal bundled --dest ~/.custom/skills
-arsenal bundled --list                   # show destinations and status
-arsenal bundled --status                 # missing, current, or outdated
+arsenal bundled --list                   # show destinations, skills, and status
+arsenal bundled --status                 # alias for --list
 # or from a checkout
 arsenal import ./skills/discovery-skills --integration codex
+arsenal import ./skills/skill-creator --integration codex
 ```
 
-Over MCP, the `install_bundled_skill` tool performs the same bundled-skill
+Over MCP, the `install_bundled_skill` tool performs the same bundled-skills
 install into a documented integration root.
 
 `bundled`, `install`, and `import` accept `--integration <id>` instead of
 `--dest`; `--integration` is repeatable and the special id `all` targets every
 integration that supports the asset's kind. `--dest` cannot be combined with
-`--integration`. `arsenal bundled --list` and `--status` report each
-destination as `missing`, `current`, or `outdated`; `--json` is available for
-scripting. Installing updates an `outdated` copy automatically; use `--force`
-to reinstall a `current` copy.
+`--integration`. `arsenal bundled --list` reports one entry per bundled skill
+and destination with its status (`missing`, `current`, or `outdated`), and
+`--json` is available for scripting. The TUI picker shows each destination's
+aggregate status: missing if any bundled skill is missing, outdated if any is
+outdated, otherwise current. Installing installs missing skills and updates
+outdated ones automatically, skipping current copies; use `--force` to
+reinstall every bundled skill. Installing fails with an `already current`
+message when every bundled skill is current and `--force` was not passed.
+
+## Harness instructions
+
+Installing `discovery-skills` makes it available, but agents do not always
+auto-invoke it: auto-invocation is not guaranteed unless harness instructions or
+hooks call discovery. Print the ready-to-paste routing snippet with:
+
+```sh
+arsenal instructions
+arsenal instructions --integration claude
+```
+
+The command prints a `## Skill discovery` snippet; it does not modify files.
+`--integration ID` tailors the target file hint: `CLAUDE.md` for Claude Code and
+`AGENTS.md` for other integrations, such as Codex, OMP, OpenCode, Pi, Gemini
+CLI, and Agents. Add the snippet to that file so the agent calls the MCP
+`suggest_skills` tool (with `languages`, `principles`, `paths`, and
+`changed: true`) or `arsenal suggest "PROMPT" --changed --json` before a task,
+reads the confidence, and uses only high/medium results. You can instead wire a
+hook or startup command that invokes the same discovery flow.
 
 ## Integrations
 
@@ -170,7 +216,7 @@ requires a destination when several sources exist.
 
 | Kind | Layout | Frontmatter |
 | --- | --- | --- |
-| `skill` | `<root>/<name>/SKILL.md` | `name`, `description`, `tags` |
+| `skill` | `<root>/<name>/SKILL.md` | `name`, `description`, `tags`, optional `languages`, `principles`, `tasks`, `applies_to` |
 | `agent` | `<root>/<name>.md` | `name`, `description`, `tools` |
 | `command` | `<root>/<name>.md` | `description` |
 | `rule` | `<root>/<name>.md` | `description`, `globs` |
@@ -185,6 +231,9 @@ requires a destination when several sources exist.
   list, an inline list, or a block list.
 - Displayed name: frontmatter `name`, then the directory name/file stem.
 - Displayed description: frontmatter `description`, then the first prose line.
+- Skills can optionally declare routing metadata (`languages`, `principles`,
+  `tasks`, `applies_to`); skills without it still participate through legacy
+  inference from `name`, `description`, and `tags`.
 
 ## Keymaps
 
@@ -293,10 +342,96 @@ arsenal suggest "review this diff" --kind skill --limit 5
 arsenal suggest deploy --kind command --json
 ```
 
-`--kind` defaults to `skill` and `--limit` to `5`; `--json` emits structured
-suggestions with their score and matched terms. Ranking normalizes plurals and
-gerunds and matches a small set of synonyms, but exact matches always outrank
-synonym matches; the CLI flags, JSON shape, and ranking API are unchanged.
+`--kind` defaults to `skill` and `--limit` to `5`. Ranking normalizes plurals
+and gerunds and matches a small set of synonyms, but exact matches always
+outrank synonym matches.
+
+### Context-aware routing
+
+Pass workspace context so the best-fitting skill wins:
+
+```sh
+arsenal suggest "review my code" --changed --json
+arsenal suggest "review my code" --language rust --principle security \
+  --path src/auth.rs --kind skill --limit 3 --json
+```
+
+- `--language`, `--principle`, and `--path` are repeatable. Language and
+  principle values are split on commas or whitespace and canonicalized (for example
+  `rs` becomes `rust`, `ts` becomes `typescript`, `a11y` becomes
+  `accessibility`); paths are matched against `applies_to` globs and used to
+  detect languages from extensions and manifest filenames.
+- `--changed` scans the current git workspace for staged, unstaged, and
+  untracked changes relative to `HEAD`. On a clean tree or when git metadata is
+  unavailable, it samples workspace files and project manifests (such as
+  `Cargo.toml`, `package.json`, `pyproject.toml`, `go.mod`, `Gemfile`,
+  `pom.xml`, `build.gradle`, `composer.json`, and `Package.swift`) to infer
+  languages.
+- Explicit flags are merged with derived context and deduplicated.
+- Text output includes a confidence column, and `--json` items add
+  `confidence` (`high`, `medium`, or `low`).
+
+For example, `review my code` in a Rust workspace with changed files and a
+security principle supplies `languages: [rust]` and `principles: [security]`, so
+`rust-security-review` ranks first with high confidence.
+
+### Skill routing metadata
+
+Skills may declare optional routing metadata in frontmatter:
+
+```yaml
+---
+name: rust-security-review
+description: Review Rust changes for security issues and unsafe-code risks.
+tags: [review, security]
+languages: [rust]
+principles: [security, testing]
+tasks: [review, audit]
+applies_to:
+  - "**/*.rs"
+  - "Cargo.toml"
+---
+```
+
+- `languages`: known language names, canonicalized (for example `rust`,
+  `python`, `typescript`).
+- `principles`: known engineering principles (for example `security`,
+  `performance`, `testing`, `accessibility`).
+- `tasks`: task or intent phrases that should match the skill.
+- `applies_to`: glob patterns matched against explicit and changed paths.
+
+All four fields are optional. Legacy skills without them are still inferred
+from `name`, `description`, and `tags`, so existing `SKILL.md` files keep
+working. `arsenal lint` reports warnings for unknown custom languages or
+principles, empty or duplicate entries, and invalid `applies_to` globs; values
+are canonicalized before comparison.
+
+### Ranking and confidence
+
+Ranking combines lexical task matching (normalized tokens, synonyms, and
+phrases) with context bonuses:
+
+- a matching declared language, principle, `applies_to` glob, or `tasks` term
+  adds a bonus and a reason such as `language:rust`, `principle:security`,
+  `glob:**/*.rs`, or `task:review`;
+- a skill whose language, principle, or glob matches receives a
+  `specificity:specialized` bonus over broad generic skills;
+- results with no language, principle, or glob specialization are tagged
+  `fallback:generic` in `matched`;
+- a skill that declares languages and matches none of the supplied languages is
+  excluded outright (hard wrong-language exclusion).
+
+Confidence is:
+
+- `high`: every requested context category matched (or, without context, a
+  strong lexical score);
+- `medium`: partial context match;
+- `low`: no context match, weak lexical match, or a generic fallback.
+
+The MCP response exposes `best_confidence` and `confident`; `confident` is true
+when the best result is `high` or `medium`. With empty context, ranking
+preserves the previous lexical scores, order, and count exactly for existing
+prompts and callers; confidence is still reported.
 
 Create an asset from the shell without opening the TUI:
 
@@ -325,8 +460,11 @@ Press `a` or use `:new agent` in the TUI:
 `enter` writes the scaffold and selects it. Existing files are never
 overwritten.
 
-In the TUI, `:suggest <PROMPT>` ranks assets with the same matcher (skills
-first) and opens a picker. `:duplicates` opens the picker on duplicate groups.
+In the TUI, `:suggest [--changed] [--language L] [--principle P] [--path PATH]... <PROMPT>`
+ranks assets with the same context-aware matcher (skills first), opens a
+picker, and shows each result's confidence label. `:duplicates` opens the
+picker on duplicate groups.
+
 In any picker, `j`/`k` or the arrow keys move, `enter` reveals the selected
 asset, and `esc` closes it.
 
@@ -403,6 +541,9 @@ arsenal lint deploy --kind skill --json
 Rules are per kind and configurable under `[lint]`: required `name`/
 `description`, length limits, kebab-case, XML angle brackets, reserved words,
 tags, body length, `model_pattern` regex, and rule `globs`/`alwaysApply`.
+Skill routing metadata is checked too: unknown custom `languages`/`principles`,
+empty or duplicate entries, and invalid `applies_to` globs are reported as
+warnings.
 
 ## History
 
@@ -521,7 +662,9 @@ arsenal install <URL|owner/repo> [--kind KIND]
                 [--integration ID... | --dest PATH] [--name NAME] [--ref REF]
                 [--subdir PATH] [--force]
 arsenal remove [NAME|PATH] [--kind KIND] [--purge]
-arsenal suggest <PROMPT>... [--kind KIND] [--limit N] [--json]
+arsenal suggest <PROMPT>... [--kind KIND] [--limit N]
+                [--language L]... [--principle P]... [--path PATH]...
+                [--changed] [--json]
 arsenal new <KIND> <NAME> [--description TEXT]
              [--integration ID | --dest PATH] [--json]
 arsenal edit <ASSET> [--kind KIND]
@@ -541,6 +684,7 @@ arsenal import <PATH> [--kind KIND]
 arsenal bundled [--integration ID... | --dest PATH] [--list] [--status]
                 [--force] [--json]
 arsenal setup
+arsenal instructions [--integration ID]
 arsenal test <ASSET> --message TEXT [--model ID] [--arg KEY=VALUE]...
                 [--json] [--no-stream]
 arsenal runs <ASSET> [--kind KIND] [--json]
@@ -617,7 +761,7 @@ Tools:
 | `write_asset` | Replace an existing asset's full Markdown document |
 | `delete_asset` | Move an asset to the trash, or `purge` it |
 | `install_asset` | Clone a GitHub/git asset into a configured root (`integration` supported) |
-| `suggest_skills` | Rank skills matching a prompt, with scores and matched terms |
+| `suggest_skills` | Rank skills using a prompt plus optional language, principle, path, and changed-file context; returns scores, matched terms, and confidence |
 | `list_duplicates` | Find assets with identical content across sources |
 | `sync_asset` | Sync an asset to integrations or destinations with conflict handling |
 | `lint_asset` | Validate an asset and return diagnostics |
@@ -630,13 +774,30 @@ Tools:
 | `list_test_runs` | Recorded test runs for an asset |
 | `list_sources` | Show configured roots, kinds, and existence (visible sources only) |
 | `server_health` | Version, protocol, source status, asset counts, bundled skill installations, warnings |
-| `install_bundled_skill` | Install or update the bundled skill into a documented integration root (`integration` required; optional `force`) |
+| `install_bundled_skill` | Install or update all bundled skills into a documented integration root (`integration` required; optional `force`) |
+
+`suggest_skills` accepts `{prompt, kind?, limit?, languages?: string[],
+principles?: string[], paths?: string[], changed?: bool}` and returns:
+
+```json
+{
+  "results": [{"asset": {}, "score": 0, "matched": [], "confidence": "high"}],
+  "total": 1,
+  "context": {"languages": ["rust"], "principles": ["security"], "paths": ["src/lib.rs"]},
+  "best_confidence": "high",
+  "confident": true
+}
+```
+
+`best_confidence` is the confidence of the top result (`high`, `medium`, `low`,
+or `none` when there are no results); `confident` is true when it is `high` or
+`medium`. Without context inputs the previous lexical ranking is preserved.
 
 `install_bundled_skill` requires `integration`, resolves that integration's
 documented user skill root, and adds it to the source overlay
-(`config.sources.toml`) if it is not configured yet. It installs or updates the
-bundled skill there (`force` defaults to `false` and reinstalls an up-to-date
-copy) and returns
+(`config.sources.toml`) if it is not configured yet. It installs missing
+bundled skills and updates outdated ones there (`force` defaults to `false` and
+reinstalls current copies too) and returns
 `{integration, root, source_added, skills: [{name, path, status_before, status_after}]}`.
 Onboarding therefore works even when the integration root has not been
 configured before. `list_sources` and `server_health` report only visible
@@ -741,6 +902,13 @@ cargo clippy --all-targets -- -D warnings
 cargo test
 cargo run
 ```
+
+Golden routing tests in the test suite pin representative prompt-plus-context
+cases (languages, principles, paths, changed files, fallback, and no-context
+compatibility) to expected skills and confidence labels. See
+[`docs/real-project-routing-validation.md`](docs/real-project-routing-validation.md)
+for MCP and TUI validation in real C#, JS/Node, TypeScript, and Rust projects,
+with Pele-compatible Mermaid diagrams.
 
 The repository has two CI workflows:
 

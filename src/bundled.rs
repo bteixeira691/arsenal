@@ -19,10 +19,16 @@ pub struct BundledSkill {
     pub content: &'static str,
 }
 
-pub const SKILLS: &[BundledSkill] = &[BundledSkill {
-    name: "discovery-skills",
-    content: include_str!("../skills/discovery-skills/SKILL.md"),
-}];
+pub const SKILLS: &[BundledSkill] = &[
+    BundledSkill {
+        name: "discovery-skills",
+        content: include_str!("../skills/discovery-skills/SKILL.md"),
+    },
+    BundledSkill {
+        name: "skill-creator",
+        content: include_str!("../skills/skill-creator/SKILL.md"),
+    },
+];
 
 #[derive(Serialize, Clone, Copy, PartialEq, Eq, Debug)]
 #[serde(rename_all = "lowercase")]
@@ -64,6 +70,26 @@ pub fn destination_status(root: &Path, skill: &BundledSkill) -> BundledStatus {
     }
 }
 
+/// Aggregate status for every bundled skill under `<root>`.
+///
+/// Missing if any skill is missing, else Outdated if any skill is outdated,
+/// else Current.
+pub fn destination_bundle_status(root: &Path) -> BundledStatus {
+    let mut outdated = false;
+    for skill in SKILLS {
+        match destination_status(root, skill) {
+            BundledStatus::Missing => return BundledStatus::Missing,
+            BundledStatus::Outdated => outdated = true,
+            BundledStatus::Current => {}
+        }
+    }
+    if outdated {
+        BundledStatus::Outdated
+    } else {
+        BundledStatus::Current
+    }
+}
+
 /// User-level skill roots offered for bundled-skill installation.
 pub fn skill_destinations() -> Vec<Destination> {
     integrations::INTEGRATIONS
@@ -76,10 +102,7 @@ pub fn skill_destinations() -> Vec<Destination> {
             let root = format!("{base}/skills");
             let path = config::expand_path(&root);
             let exists = path.is_dir();
-            let status = SKILLS
-                .first()
-                .map(|skill| destination_status(&path, skill))
-                .unwrap_or(BundledStatus::Missing);
+            let status = destination_bundle_status(&path);
             Some(Destination {
                 integration: integration.name,
                 root,
@@ -173,12 +196,48 @@ mod tests {
     }
 
     #[test]
-    fn bundled_skill_lints_cleanly() {
+    fn bundled_skills_lint_cleanly() {
         let temp = tempfile::tempdir().unwrap();
-        let path = temp.path().join("SKILL.md");
-        fs::write(&path, SKILLS[0].content).unwrap();
-        let asset = crate::asset::Asset::load(&path, Kind::Skill, "test").unwrap();
-        let report = crate::lint::lint(&asset, &crate::config::LintCfg::default());
-        assert_eq!(report.errors, 0, "{:?}", report.diagnostics);
+        for skill in SKILLS {
+            let directory = temp.path().join(skill.name);
+            fs::create_dir_all(&directory).unwrap();
+            let path = directory.join("SKILL.md");
+            fs::write(&path, skill.content).unwrap();
+            let asset = crate::asset::Asset::load(&path, Kind::Skill, "test").unwrap();
+            let report = crate::lint::lint(&asset, &crate::config::LintCfg::default());
+            assert_eq!(report.errors, 0, "{}: {:?}", skill.name, report.diagnostics);
+        }
+    }
+
+    #[test]
+    fn bundle_status_aggregates_every_skill() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("skills");
+        assert_eq!(destination_bundle_status(&root), BundledStatus::Missing);
+
+        install(&SKILLS[0], &root, false).unwrap();
+        assert_eq!(destination_bundle_status(&root), BundledStatus::Missing);
+
+        install(&SKILLS[1], &root, false).unwrap();
+        assert_eq!(destination_bundle_status(&root), BundledStatus::Current);
+
+        fs::write(root.join(SKILLS[1].name).join("SKILL.md"), "old content").unwrap();
+        assert_eq!(destination_bundle_status(&root), BundledStatus::Outdated);
+
+        fs::remove_dir_all(root.join(SKILLS[0].name)).unwrap();
+        assert_eq!(destination_bundle_status(&root), BundledStatus::Missing);
+    }
+
+    #[test]
+    fn install_writes_every_bundled_skill() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("skills");
+        for skill in SKILLS {
+            let path = install(skill, &root, false).unwrap();
+            assert_eq!(path, root.join(skill.name).join("SKILL.md"));
+            assert_eq!(fs::read_to_string(&path).unwrap(), skill.content);
+            assert_eq!(destination_status(&root, skill), BundledStatus::Current);
+        }
+        assert_eq!(destination_bundle_status(&root), BundledStatus::Current);
     }
 }

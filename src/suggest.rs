@@ -1,15 +1,43 @@
 //! Prompt-to-skill routing suggestions.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
 use std::sync::LazyLock;
 
 use crate::asset::{Asset, Kind};
+use crate::context;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SuggestContext {
+    pub languages: Vec<String>,
+    pub principles: Vec<String>,
+    pub paths: Vec<PathBuf>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Confidence {
+    High,
+    Medium,
+    Low,
+}
+
+impl Confidence {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Confidence::High => "high",
+            Confidence::Medium => "medium",
+            Confidence::Low => "low",
+        }
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Suggestion {
     pub index: usize,
     pub score: i64,
     pub matched: Vec<String>,
+    pub confidence: Confidence,
 }
 
 const STOPWORDS: &[&str] = &[
@@ -419,7 +447,251 @@ fn score_asset(
     (score, reasons.into_iter().collect())
 }
 
+fn raw_tokens(text: &str) -> Vec<String> {
+    text.to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|token| !token.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+fn field_value<'a>(asset: &'a Asset, names: &[&str]) -> Option<&'a str> {
+    for name in names {
+        if let Some(value) = asset.fields.get(*name) {
+            return Some(value);
+        }
+    }
+    asset
+        .fields
+        .iter()
+        .find(|(key, _)| names.iter().any(|name| key.eq_ignore_ascii_case(name)))
+        .map(|(_, value)| value.as_str())
+}
+
+fn split_list(value: &str) -> impl Iterator<Item = &str> {
+    value
+        .split(|c: char| c == ',' || c.is_whitespace())
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+}
+
+fn split_globs(value: &str) -> Vec<String> {
+    value
+        .split(',')
+        .map(|part| part.trim().trim_matches(['"', '\'', '`']).trim())
+        .filter(|part| !part.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+fn canonical_task(input: &str) -> String {
+    let normalized = input.trim().to_lowercase();
+    if normalized.is_empty() {
+        return normalized;
+    }
+    let stemmed = stem(&normalized);
+    if let Some(group) = synonym_group_for(&stemmed) {
+        return SYNONYM_GROUPS[group][0].to_string();
+    }
+    normalized
+}
+
+#[derive(Default)]
+struct AssetFacets {
+    languages: BTreeSet<String>,
+    principles: BTreeSet<String>,
+    tasks: BTreeSet<String>,
+    globs: Vec<String>,
+}
+
+fn extract_facets(asset: &Asset) -> AssetFacets {
+    let mut facets = AssetFacets::default();
+
+    if let Some(value) = field_value(asset, &["languages", "language"]) {
+        for term in split_list(value) {
+            facets.languages.insert(context::canonical_language(term));
+        }
+    }
+    if let Some(value) = field_value(asset, &["principles", "principle"]) {
+        for term in split_list(value) {
+            facets.principles.insert(context::canonical_principle(term));
+        }
+    }
+    if let Some(value) = field_value(asset, &["tasks", "task"]) {
+        for term in split_list(value) {
+            facets.tasks.insert(canonical_task(term));
+        }
+    }
+    if let Some(value) = field_value(asset, &["applies_to", "globs"]) {
+        facets.globs = split_globs(value);
+    }
+
+    let mut tokens: Vec<String> = Vec::new();
+    for tag in &asset.tags {
+        tokens.extend(raw_tokens(tag));
+    }
+    tokens.extend(raw_tokens(&asset.name));
+
+    if facets.languages.is_empty() {
+        for token in &tokens {
+            if context::is_known_language(token) {
+                facets.languages.insert(context::canonical_language(token));
+            }
+        }
+    }
+    if facets.principles.is_empty() {
+        for token in &tokens {
+            if context::is_known_principle(token) {
+                facets
+                    .principles
+                    .insert(context::canonical_principle(token));
+            }
+        }
+    }
+    if facets.tasks.is_empty() {
+        for token in &tokens {
+            let stemmed = stem(token);
+            if let Some(group) = synonym_group_for(&stemmed) {
+                facets.tasks.insert(SYNONYM_GROUPS[group][0].to_string());
+            }
+        }
+    }
+
+    facets
+}
+
+fn task_matches_prompt(task: &str, prompt_tokens: &[NormToken]) -> bool {
+    let stemmed = stem(task);
+    let group = synonym_group_for(&stemmed);
+    prompt_tokens
+        .iter()
+        .any(|token| token.stem == stemmed || (group.is_some() && token.group == group))
+}
+
+struct ContextMatch {
+    bonus: i64,
+    reasons: BTreeSet<String>,
+    language_matched: bool,
+    principle_matched: bool,
+    glob_matched: bool,
+}
+
+fn match_context(
+    facets: &AssetFacets,
+    prompt_tokens: &[NormToken],
+    context: &SuggestContext,
+    context_languages: &BTreeSet<String>,
+    context_principles: &BTreeSet<String>,
+) -> ContextMatch {
+    let mut matched = ContextMatch {
+        bonus: 0,
+        reasons: BTreeSet::new(),
+        language_matched: false,
+        principle_matched: false,
+        glob_matched: false,
+    };
+
+    for language in &facets.languages {
+        if context_languages.contains(language) {
+            matched.bonus += 120;
+            matched.reasons.insert(format!("language:{language}"));
+            matched.language_matched = true;
+        }
+    }
+    for principle in &facets.principles {
+        if context_principles.contains(principle) {
+            matched.bonus += 70;
+            matched.reasons.insert(format!("principle:{principle}"));
+            matched.principle_matched = true;
+        }
+    }
+    for glob in &facets.globs {
+        let hit = context
+            .paths
+            .iter()
+            .any(|path| context::glob_matches(glob, &path.to_string_lossy()));
+        if hit {
+            matched.bonus += 40;
+            matched.reasons.insert(format!("glob:{glob}"));
+            matched.glob_matched = true;
+        }
+    }
+    for task in &facets.tasks {
+        if task_matches_prompt(task, prompt_tokens) {
+            matched.bonus += 50;
+            matched.reasons.insert(format!("task:{task}"));
+        }
+    }
+
+    if matched.language_matched || matched.principle_matched || matched.glob_matched {
+        matched.bonus += 100;
+        matched
+            .reasons
+            .insert("specificity:specialized".to_string());
+    } else {
+        matched.reasons.insert("fallback:generic".to_string());
+    }
+    matched
+}
+
+fn confidence_for(
+    score: i64,
+    context_requested: bool,
+    context: &SuggestContext,
+    context_match: Option<&ContextMatch>,
+) -> Confidence {
+    if !context_requested {
+        return if score >= 100 {
+            Confidence::High
+        } else if score >= 30 {
+            Confidence::Medium
+        } else {
+            Confidence::Low
+        };
+    }
+
+    let languages_requested = !context.languages.is_empty();
+    let principles_requested = !context.principles.is_empty();
+    let paths_requested = !context.paths.is_empty();
+
+    let mut requested = languages_requested as i32 + principles_requested as i32;
+    if requested == 0 && paths_requested {
+        requested = 1;
+    }
+
+    let Some(context_match) = context_match else {
+        return Confidence::Low;
+    };
+    let mut matched =
+        context_match.language_matched as i32 + context_match.principle_matched as i32;
+    if (languages_requested || principles_requested) && matched == 0 && context_match.glob_matched {
+        matched = 1;
+    }
+    if !languages_requested && !principles_requested && paths_requested {
+        matched = context_match.glob_matched as i32;
+    }
+
+    if requested > 0 && matched >= requested {
+        Confidence::High
+    } else if matched > 0 {
+        Confidence::Medium
+    } else {
+        Confidence::Low
+    }
+}
+
+#[cfg(test)]
 pub fn rank(assets: &[Asset], prompt: &str, kind: Option<Kind>, limit: usize) -> Vec<Suggestion> {
+    rank_with_context(assets, prompt, kind, &SuggestContext::default(), limit)
+}
+
+pub fn rank_with_context(
+    assets: &[Asset],
+    prompt: &str,
+    kind: Option<Kind>,
+    context: &SuggestContext,
+    limit: usize,
+) -> Vec<Suggestion> {
     if limit == 0 {
         return Vec::new();
     }
@@ -430,17 +702,60 @@ pub fn rank(assets: &[Asset], prompt: &str, kind: Option<Kind>, limit: usize) ->
     }
     let prompt_plain = plain_words(prompt);
 
+    let context_requested = !context.languages.is_empty()
+        || !context.principles.is_empty()
+        || !context.paths.is_empty();
+    let context_languages: BTreeSet<String> = context
+        .languages
+        .iter()
+        .map(|language| context::canonical_language(language))
+        .collect();
+    let context_principles: BTreeSet<String> = context
+        .principles
+        .iter()
+        .map(|principle| context::canonical_principle(principle))
+        .collect();
+
     let mut suggestions: Vec<Suggestion> = assets
         .iter()
         .enumerate()
         .filter(|(_, asset)| kind.is_none_or(|k| asset.kind == k))
         .filter_map(|(index, asset)| {
-            let (score, matched) = score_asset(asset, &prompt_tokens, &prompt_plain);
+            let (mut score, lexical_matched) = score_asset(asset, &prompt_tokens, &prompt_plain);
+            let mut reasons: BTreeSet<String> = lexical_matched.into_iter().collect();
+            let mut context_match = None;
+
+            if context_requested {
+                let facets = extract_facets(asset);
+                if !context_languages.is_empty()
+                    && !facets.languages.is_empty()
+                    && facets
+                        .languages
+                        .iter()
+                        .all(|language| !context_languages.contains(language))
+                {
+                    return None;
+                }
+                let matched = match_context(
+                    &facets,
+                    &prompt_tokens,
+                    context,
+                    &context_languages,
+                    &context_principles,
+                );
+                score += matched.bonus;
+                reasons.extend(matched.reasons.iter().cloned());
+                context_match = Some(matched);
+            }
+
             if score > 0 {
+                let confidence =
+                    confidence_for(score, context_requested, context, context_match.as_ref());
                 Some(Suggestion {
                     index,
                     score,
-                    matched,
+                    matched: reasons.into_iter().collect(),
+                    confidence,
                 })
             } else {
                 None
@@ -695,5 +1010,295 @@ mod tests {
         );
 
         assert!(rank(&assets, "create", Some(Kind::Skill), 0).is_empty());
+    }
+
+    fn asset_with_fields(
+        name: &str,
+        kind: Kind,
+        tags: &[&str],
+        description: &str,
+        fields: &[(&str, &str)],
+    ) -> Asset {
+        let mut asset = asset(name, kind, tags, description);
+        asset.fields = fields
+            .iter()
+            .map(|(key, value)| ((*key).to_string(), (*value).to_string()))
+            .collect();
+        asset
+    }
+
+    fn rust_context(principle: Option<&str>, path: Option<&str>) -> SuggestContext {
+        SuggestContext {
+            languages: vec!["rust".into()],
+            principles: principle.map(str::to_string).into_iter().collect(),
+            paths: path.map(PathBuf::from).into_iter().collect(),
+        }
+    }
+
+    #[test]
+    fn context_rust_security_ranking_and_exclusions() {
+        let assets = vec![
+            asset_with_fields(
+                "generic-code-review",
+                Kind::Skill,
+                &[],
+                "Review code changes.",
+                &[("tasks", "review")],
+            ),
+            asset_with_fields(
+                "rust-security-review",
+                Kind::Skill,
+                &[],
+                "Review Rust code for security issues.",
+                &[
+                    ("languages", "rust"),
+                    ("principles", "security"),
+                    ("tasks", "review"),
+                ],
+            ),
+            asset_with_fields(
+                "rust-performance-review",
+                Kind::Skill,
+                &[],
+                "Review Rust code for performance.",
+                &[
+                    ("languages", "rust"),
+                    ("principles", "performance"),
+                    ("tasks", "review"),
+                ],
+            ),
+            asset_with_fields(
+                "python-review",
+                Kind::Skill,
+                &[],
+                "Review Python code.",
+                &[
+                    ("languages", "python"),
+                    ("principles", "security"),
+                    ("tasks", "review"),
+                ],
+            ),
+        ];
+
+        let context = rust_context(Some("security"), Some("src/lib.rs"));
+        let ranked = rank_with_context(&assets, "review my code", None, &context, 10);
+
+        assert_eq!(assets[ranked[0].index].name, "rust-security-review");
+        assert_eq!(ranked[0].confidence, Confidence::High);
+        assert!(ranked[0].matched.contains(&"language:rust".to_string()));
+        assert!(
+            ranked[0]
+                .matched
+                .contains(&"principle:security".to_string())
+        );
+        assert!(ranked[0].matched.contains(&"task:review".to_string()));
+
+        let generic = ranked
+            .iter()
+            .find(|s| assets[s.index].name == "generic-code-review")
+            .expect("generic skill stays as fallback");
+        assert_eq!(generic.confidence, Confidence::Low);
+        assert!(generic.matched.contains(&"fallback:generic".to_string()));
+        assert!(ranked[0].score > generic.score);
+
+        assert!(
+            !ranked
+                .iter()
+                .any(|s| assets[s.index].name == "python-review"),
+            "wrong-language skill must be excluded"
+        );
+    }
+
+    #[test]
+    fn context_rust_performance_prefers_matching_principle() {
+        let assets = vec![
+            asset_with_fields(
+                "rust-security-review",
+                Kind::Skill,
+                &[],
+                "Review Rust code.",
+                &[
+                    ("languages", "rust"),
+                    ("principles", "security"),
+                    ("tasks", "review"),
+                ],
+            ),
+            asset_with_fields(
+                "rust-performance-review",
+                Kind::Skill,
+                &[],
+                "Review Rust code.",
+                &[
+                    ("languages", "rust"),
+                    ("principles", "performance"),
+                    ("tasks", "review"),
+                ],
+            ),
+        ];
+        let context = rust_context(Some("performance"), None);
+        let ranked = rank_with_context(&assets, "review code", None, &context, 10);
+        assert_eq!(assets[ranked[0].index].name, "rust-performance-review");
+        assert_eq!(ranked[0].confidence, Confidence::High);
+        assert!(
+            ranked[0]
+                .matched
+                .contains(&"principle:performance".to_string())
+        );
+        let security = ranked
+            .iter()
+            .find(|s| assets[s.index].name == "rust-security-review")
+            .unwrap();
+        assert_eq!(security.confidence, Confidence::Medium);
+    }
+
+    #[test]
+    fn context_infers_facets_from_tags_and_name_for_legacy_skills() {
+        let assets = vec![asset_with_fields(
+            "rust-security",
+            Kind::Skill,
+            &["rust", "security"],
+            "Review code.",
+            &[],
+        )];
+        let context = rust_context(Some("security"), None);
+        let ranked = rank_with_context(&assets, "review code", None, &context, 10);
+        assert_eq!(ranked.len(), 1);
+        assert_eq!(ranked[0].confidence, Confidence::High);
+        assert!(ranked[0].matched.contains(&"language:rust".to_string()));
+        assert!(
+            ranked[0]
+                .matched
+                .contains(&"principle:security".to_string())
+        );
+    }
+
+    #[test]
+    fn context_wrong_language_is_excluded_even_on_lexical_match() {
+        let assets = vec![
+            asset_with_fields(
+                "python-review",
+                Kind::Skill,
+                &["python"],
+                "Review code.",
+                &[],
+            ),
+            asset_with_fields("generic-review", Kind::Skill, &[], "Review code.", &[]),
+        ];
+        let context = rust_context(None, None);
+        let ranked = rank_with_context(&assets, "review code", None, &context, 10);
+        assert!(
+            !ranked
+                .iter()
+                .any(|s| assets[s.index].name == "python-review")
+        );
+        assert!(
+            ranked
+                .iter()
+                .any(|s| assets[s.index].name == "generic-review")
+        );
+    }
+
+    #[test]
+    fn context_glob_applies_to_match_and_path_only_confidence() {
+        let assets = vec![
+            asset_with_fields(
+                "frontend-review",
+                Kind::Skill,
+                &[],
+                "Review code.",
+                &[
+                    ("tasks", "review"),
+                    ("applies_to", "src/web/**/*.ts, apps/**/*.tsx"),
+                ],
+            ),
+            asset_with_fields(
+                "generic-review",
+                Kind::Skill,
+                &[],
+                "Review code.",
+                &[("tasks", "review")],
+            ),
+        ];
+        let context = SuggestContext {
+            languages: Vec::new(),
+            principles: Vec::new(),
+            paths: vec![PathBuf::from("src/web/app.ts")],
+        };
+        let ranked = rank_with_context(&assets, "review code", None, &context, 10);
+        assert_eq!(assets[ranked[0].index].name, "frontend-review");
+        assert_eq!(ranked[0].confidence, Confidence::High);
+        assert!(
+            ranked[0]
+                .matched
+                .contains(&"glob:src/web/**/*.ts".to_string())
+        );
+        let generic = ranked
+            .iter()
+            .find(|s| assets[s.index].name == "generic-review")
+            .unwrap();
+        assert_eq!(generic.confidence, Confidence::Low);
+        assert!(generic.matched.contains(&"fallback:generic".to_string()));
+    }
+
+    #[test]
+    fn context_path_only_without_glob_is_low_confidence() {
+        let assets = vec![asset_with_fields(
+            "review-skill",
+            Kind::Skill,
+            &[],
+            "Review code.",
+            &[("tasks", "review")],
+        )];
+        let context = SuggestContext {
+            languages: Vec::new(),
+            principles: Vec::new(),
+            paths: vec![PathBuf::from("src/lib.rs")],
+        };
+        let ranked = rank_with_context(&assets, "review code", None, &context, 10);
+        assert_eq!(ranked.len(), 1);
+        assert_eq!(ranked[0].confidence, Confidence::Low);
+        assert!(ranked[0].matched.contains(&"fallback:generic".to_string()));
+    }
+
+    #[test]
+    fn context_ranking_is_deterministic_and_respects_kind_limit() {
+        let assets = vec![
+            asset_with_fields(
+                "rust-review",
+                Kind::Skill,
+                &[],
+                "Review code.",
+                &[("languages", "rust"), ("tasks", "review")],
+            ),
+            asset_with_fields(
+                "rust-review-command",
+                Kind::Command,
+                &[],
+                "Review code.",
+                &[("languages", "rust"), ("tasks", "review")],
+            ),
+            asset_with_fields(
+                "rust-lint",
+                Kind::Skill,
+                &[],
+                "Review code.",
+                &[("languages", "rust"), ("tasks", "review")],
+            ),
+        ];
+        let context = rust_context(None, None);
+        let first = rank_with_context(&assets, "review code", Some(Kind::Skill), &context, 1);
+        let second = rank_with_context(&assets, "review code", Some(Kind::Skill), &context, 1);
+        assert_eq!(first, second);
+        assert_eq!(first.len(), 1);
+        assert_eq!(assets[first[0].index].kind, Kind::Skill);
+    }
+
+    #[test]
+    fn empty_context_matches_legacy_scores_with_confidence() {
+        let assets = vec![asset("pdf", Kind::Skill, &[], "Work with PDFs.")];
+        let legacy = rank(&assets, "pdf", None, 10);
+        let empty = rank_with_context(&assets, "pdf", None, &SuggestContext::default(), 10);
+        assert_eq!(legacy, empty);
+        assert_eq!(legacy[0].confidence, Confidence::High);
     }
 }
