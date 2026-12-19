@@ -235,6 +235,49 @@ fn mcp_stdio_round_trip() {
     assert!(output.status.success(), "{output:?}");
 }
 
+#[test]
+fn diff_version_shows_flat_asset_content() {
+    let directory = tempfile::tempdir().unwrap();
+    let skills = directory.path().join("skills");
+    fs::create_dir_all(&skills).unwrap();
+    let mut mcp = Mcp::start_with(
+        &directory.path().join("config.toml"),
+        &[("agent", &skills)],
+        None,
+    );
+
+    let initial = "---\nname: review-agent\ndescription: Review code\n---\n\n# Review Agent\n\nInitial body.\n";
+    let second = "---\nname: review-agent\ndescription: Review code\n---\n\n# Review Agent\n\nSecond revision body.\n";
+    let third = "---\nname: review-agent\ndescription: Review code\n---\n\n# Review Agent\n\nThird revision marker.\n";
+    let created = mcp.tool(
+        1,
+        "create_asset",
+        json!({
+            "kind": "agent",
+            "name": "review-agent",
+            "description": "Review code",
+            "content": initial
+        }),
+    );
+    let path = created["path"].as_str().unwrap().to_string();
+    assert!(Path::new(&path).is_file());
+    assert_eq!(
+        Path::new(&path).extension().and_then(|ext| ext.to_str()),
+        Some("md")
+    );
+
+    mcp.tool(2, "write_asset", json!({ "path": path, "content": second }));
+    mcp.tool(3, "write_asset", json!({ "path": path, "content": third }));
+    let versions = mcp.tool(4, "list_versions", json!({ "path": path }));
+    assert!(versions["versions"].as_array().unwrap().len() >= 2);
+
+    let diff = mcp.tool(5, "diff_version", json!({ "path": path, "from": 2 }));
+    let text = diff["diff"].as_str().unwrap();
+    assert!(text.contains("Third revision marker"), "{text}");
+    assert!(!text.contains("redacted"), "{text}");
+    assert!(mcp.close().status.success());
+}
+
 fn skill_document(name: &str, description: &str) -> String {
     format!(
         "---\nname: {name}\ndescription: {description}\n---\n\n# {name}\n\nThis body is long enough to avoid the short-body lint warning in the lint engine.\n"

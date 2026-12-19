@@ -304,10 +304,9 @@ pub fn install_many_with_progress(
         })
         .collect();
     for destination in &targets {
-        if let Some(parent) = destination.parent() {
-            fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
-        }
-        if destination.exists() && !request.force {
+        let parent = parent_dir(destination);
+        fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+        if fs::symlink_metadata(destination).is_ok() && !request.force {
             bail!(
                 "{} already exists; pass --force to replace it (the old copy is moved to trash)",
                 destination.display()
@@ -322,35 +321,43 @@ pub fn install_many_with_progress(
 
     let trash = request.trash_dir.clone().unwrap_or_else(config::data_dir);
     let mut installed = Vec::with_capacity(targets.len());
+    // Each destination is staged inside its own root and swapped into place
+    // only after the staged copy verifies. If a later destination fails,
+    // earlier completed destinations stay installed; the failing destination
+    // keeps its previous copy and leaves no partial target behind.
     for destination in targets {
-        if destination.exists() {
-            asset::trash_path(&destination, &trash)
-                .map_err(anyhow::Error::msg)
-                .with_context(|| {
-                    format!("replacing existing destination {}", destination.display())
-                })?;
-        }
+        let root = parent_dir(&destination);
         progress(Progress {
             phase: Phase::Copy,
             percent: None,
             detail: format!("copying to {}", destination.display()),
         });
         let files = if is_skill {
-            asset::copy_tree(&source, &destination)
+            let staging = tempfile::Builder::new()
+                .prefix(".arsenal-install-")
+                .tempdir_in(root)
+                .with_context(|| format!("staging in {}", root.display()))?;
+            let files = asset::copy_tree(&source, staging.path())
                 .map_err(anyhow::Error::msg)
-                .with_context(|| format!("copying to {}", destination.display()))?
+                .with_context(|| format!("staging copy for {}", destination.display()))?;
+            if !staging.path().join("SKILL.md").is_file() {
+                bail!(
+                    "copied skill is missing SKILL.md at {}",
+                    destination.display()
+                );
+            }
+            replace_installed(staging.path(), &destination, &trash)?;
+            let _ = staging.keep();
+            files
         } else {
-            fs::copy(&source, &destination)
-                .with_context(|| format!("copying to {}", destination.display()))?;
+            let temporary = tempfile::NamedTempFile::new_in(root)
+                .with_context(|| format!("staging in {}", root.display()))?;
+            fs::copy(&source, temporary.path())
+                .with_context(|| format!("staging copy for {}", destination.display()))?;
+            replace_installed(temporary.path(), &destination, &trash)?;
+            let _ = temporary.keep();
             1
         };
-
-        if is_skill && !destination.join("SKILL.md").is_file() {
-            bail!(
-                "copied skill is missing SKILL.md at {}",
-                destination.display()
-            );
-        }
         installed.push(Installed {
             path: destination,
             kind: request.kind,
@@ -366,6 +373,52 @@ pub fn install_many_with_progress(
         detail: format!("installed {} file(s)", total_files),
     });
     Ok(installed)
+}
+
+fn parent_dir(path: &Path) -> &Path {
+    path.parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+}
+
+fn restore_installed(previous: &Path, destination: &Path) -> std::io::Result<()> {
+    match fs::rename(previous, destination) {
+        Ok(()) => Ok(()),
+        Err(_) => {
+            if previous.is_dir() {
+                asset::copy_tree(previous, destination)
+                    .map(|_| ())
+                    .map_err(std::io::Error::other)?;
+                fs::remove_dir_all(previous)
+            } else {
+                fs::copy(previous, destination)?;
+                fs::remove_file(previous)
+            }
+        }
+    }
+}
+
+fn replace_installed(staged: &Path, destination: &Path, trash: &Path) -> Result<()> {
+    let previous = if fs::symlink_metadata(destination).is_ok() {
+        Some(
+            asset::trash_path(destination, trash)
+                .map_err(anyhow::Error::msg)
+                .with_context(|| {
+                    format!("replacing existing destination {}", destination.display())
+                })?,
+        )
+    } else {
+        None
+    };
+    match fs::rename(staged, destination) {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            if let Some(previous) = previous {
+                let _ = restore_installed(&previous, destination);
+            }
+            Err(error).with_context(|| format!("installing {}", destination.display()))
+        }
+    }
 }
 
 fn requested_or(requested: &Option<String>, fallback: String) -> String {
@@ -1178,6 +1231,86 @@ mod tests {
         }
         assert!(
             WalkDir::new(trash.path())
+                .into_iter()
+                .filter_map(Result::ok)
+                .any(|entry| entry.file_name() == "demo")
+        );
+    }
+
+    #[cfg(unix)]
+    fn repo_with_symlinked_skill() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let skill = root.join("skills/demo");
+        fs::create_dir_all(&skill).unwrap();
+        fs::write(
+            skill.join("SKILL.md"),
+            "---\nname: demo\ndescription: Deploys\n---\n\nNEW BODY\n",
+        )
+        .unwrap();
+        fs::write(skill.join("keep.txt"), "NEW-KEEP").unwrap();
+        std::os::unix::fs::symlink("/etc/hostname", skill.join("escape")).unwrap();
+        for args in [
+            vec!["init", "--quiet"],
+            vec!["config", "user.email", "test@example.com"],
+            vec!["config", "user.name", "Test"],
+            vec!["add", "-A"],
+            vec!["commit", "--quiet", "-m", "fixture"],
+        ] {
+            let status = Command::new("git")
+                .arg("-C")
+                .arg(root)
+                .args(&args)
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?} failed");
+        }
+        dir
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn force_install_copy_failure_preserves_existing_destination_and_cleans_staging() {
+        let repo = repo_with_symlinked_skill();
+        let dest = tempfile::tempdir().unwrap();
+        let existing = dest.path().join("demo");
+        fs::create_dir_all(&existing).unwrap();
+        fs::write(existing.join("SKILL.md"), "OLD-SKILL").unwrap();
+        fs::write(existing.join("keep.txt"), "OLD-KEEP").unwrap();
+
+        let mut request = request(
+            &format!("file://{}/", repo.path().display()),
+            Kind::Skill,
+            dest.path(),
+        );
+        request.subdir = Some("skills/demo".into());
+        request.force = true;
+        request.trash_dir = Some(dest.path().join("data"));
+
+        let error = format!("{:#}", install(&request).unwrap_err());
+        assert!(error.contains("symbolic link"), "{error}");
+        assert_eq!(
+            fs::read_to_string(existing.join("SKILL.md")).unwrap(),
+            "OLD-SKILL"
+        );
+        assert_eq!(
+            fs::read_to_string(existing.join("keep.txt")).unwrap(),
+            "OLD-KEEP"
+        );
+        let leftovers: Vec<_> = fs::read_dir(dest.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".arsenal-install-")
+            })
+            .map(|entry| entry.path())
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+        assert!(
+            !WalkDir::new(dest.path().join("data"))
                 .into_iter()
                 .filter_map(Result::ok)
                 .any(|entry| entry.file_name() == "demo")

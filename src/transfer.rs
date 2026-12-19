@@ -149,18 +149,115 @@ fn clean_join(root: &Path, relative: &Path) -> Option<PathBuf> {
     }
 }
 
-fn prepare_destination(path: &Path, force: bool, trash: &Path) -> Result<()> {
-    if !path.exists() {
-        return Ok(());
+fn normalized_path(path: &Path) -> PathBuf {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .join(path)
+    };
+    let mut normalized = PathBuf::new();
+    for component in absolute.components() {
+        match component {
+            Component::Prefix(prefix) => normalized.push(prefix.as_os_str()),
+            Component::RootDir => normalized.push(component.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !normalized.pop() {
+                    normalized.push(component.as_os_str());
+                }
+            }
+            Component::Normal(part) => normalized.push(part),
+        }
     }
-    if !force {
+    if let Ok(canonical) = fs::canonicalize(&normalized) {
+        return canonical;
+    }
+    let mut existing = normalized.as_path();
+    let mut suffix: Vec<&std::ffi::OsStr> = Vec::new();
+    while let Some(parent) = existing.parent() {
+        if let Some(name) = existing.file_name() {
+            suffix.push(name);
+        }
+        existing = parent;
+        if let Ok(mut canonical) = fs::canonicalize(existing) {
+            for part in suffix.iter().rev() {
+                canonical.push(part);
+            }
+            return canonical;
+        }
+    }
+    normalized
+}
+
+fn ensure_export_destination_safe(asset: &Asset, destination: &Path) -> Result<()> {
+    let source = if asset.kind == Kind::Skill && is_skill_bundle(asset) {
+        asset
+            .path
+            .parent()
+            .ok_or_else(|| anyhow::anyhow!("SKILL.md has no parent directory"))?
+    } else {
+        asset.path.as_path()
+    };
+    let source_abs = normalized_path(source);
+    let destination_abs = normalized_path(destination);
+    if destination_abs == source_abs
+        || destination_abs.starts_with(&source_abs)
+        || source_abs.starts_with(&destination_abs)
+    {
         bail!(
-            "{} already exists; pass --force to replace it",
-            path.display()
+            "refusing to export {} over its own source {}",
+            destination.display(),
+            source.display()
         );
     }
-    asset::trash_path(path, trash).map_err(anyhow::Error::msg)?;
     Ok(())
+}
+
+fn restore_trashed(previous: &Path, destination: &Path) -> io::Result<()> {
+    match fs::rename(previous, destination) {
+        Ok(()) => Ok(()),
+        Err(_) => {
+            if previous.is_dir() {
+                asset::copy_tree(previous, destination)
+                    .map(|_| ())
+                    .map_err(io::Error::other)?;
+                fs::remove_dir_all(previous)
+            } else {
+                fs::copy(previous, destination)?;
+                fs::remove_file(previous)
+            }
+        }
+    }
+}
+
+fn commit_staged(staged: &Path, destination: &Path, force: bool, trash: &Path) -> Result<()> {
+    let existed = fs::symlink_metadata(destination).is_ok();
+    if existed && !force {
+        bail!(
+            "{} already exists; pass --force to replace it",
+            destination.display()
+        );
+    }
+    let previous = if existed {
+        Some(
+            asset::trash_path(destination, trash)
+                .map_err(anyhow::Error::msg)
+                .with_context(|| format!("replacing {}", destination.display()))?,
+        )
+    } else {
+        None
+    };
+    match fs::rename(staged, destination) {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            if let Some(previous) = previous {
+                let _ = restore_trashed(&previous, destination);
+            }
+            Err(error).with_context(|| format!("installing {}", destination.display()))
+        }
+    }
 }
 
 /// Export one asset as a zip archive or a directory.
@@ -190,19 +287,25 @@ pub fn export_asset(
             }
         }
     };
+    ensure_export_destination_safe(asset, &destination)?;
     if let Some(parent) = destination.parent() {
         fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
     }
-    prepare_destination(&destination, force, trash)?;
+    if fs::symlink_metadata(&destination).is_ok() && !force {
+        bail!(
+            "{} already exists; pass --force to replace it",
+            destination.display()
+        );
+    }
 
     match format {
-        Format::Zip => export_zip(asset, &destination, &slug)?,
-        Format::Dir => export_dir(asset, &destination)?,
+        Format::Zip => export_zip(asset, &destination, &slug, force, trash)?,
+        Format::Dir => export_dir(asset, &destination, force, trash)?,
     }
     Ok(destination)
 }
 
-fn export_dir(asset: &Asset, destination: &Path) -> Result<()> {
+fn export_dir(asset: &Asset, destination: &Path, force: bool, trash: &Path) -> Result<()> {
     let parent = destination
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -227,8 +330,8 @@ fn export_dir(asset: &Asset, destination: &Path) -> Result<()> {
                 )
             })?;
         }
-        fs::rename(staging.path(), destination)
-            .with_context(|| format!("moving export into {}", destination.display()))?;
+        commit_staged(staging.path(), destination, force, trash)?;
+        let _ = staging.keep();
     } else {
         let temporary = tempfile::NamedTempFile::new_in(parent)?;
         fs::copy(&asset.path, temporary.path()).with_context(|| {
@@ -238,15 +341,19 @@ fn export_dir(asset: &Asset, destination: &Path) -> Result<()> {
                 destination.display()
             )
         })?;
-        temporary
-            .persist(destination)
-            .map_err(|error| error.error)
-            .with_context(|| format!("installing {}", destination.display()))?;
+        commit_staged(temporary.path(), destination, force, trash)?;
+        let _ = temporary.keep();
     }
     Ok(())
 }
 
-fn export_zip(asset: &Asset, destination: &Path, slug: &str) -> Result<()> {
+fn export_zip(
+    asset: &Asset,
+    destination: &Path,
+    slug: &str,
+    force: bool,
+    trash: &Path,
+) -> Result<()> {
     let parent = destination
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -285,10 +392,8 @@ fn export_zip(asset: &Asset, destination: &Path, slug: &str) -> Result<()> {
         }
         writer.finish().context("finalizing zip archive")?;
     }
-    temporary
-        .persist(destination)
-        .map_err(|error| error.error)
-        .with_context(|| format!("installing archive {}", destination.display()))?;
+    commit_staged(temporary.path(), destination, force, trash)?;
+    let _ = temporary.keep();
     Ok(())
 }
 
@@ -305,14 +410,31 @@ fn zip_options(path: &Path) -> SimpleFileOptions {
 }
 
 fn extract_zip(source: &Path, destination: &Path) -> Result<()> {
+    extract_zip_with_limits(
+        source,
+        destination,
+        MAX_ZIP_ENTRIES,
+        MAX_ZIP_FILE_BYTES,
+        MAX_ZIP_TOTAL_BYTES,
+    )
+}
+
+fn extract_zip_with_limits(
+    source: &Path,
+    destination: &Path,
+    max_entries: usize,
+    max_file_bytes: u64,
+    max_total_bytes: u64,
+) -> Result<()> {
     let file = File::open(source).with_context(|| format!("opening {}", source.display()))?;
     let mut archive = ZipArchive::new(file).context("reading zip archive")?;
-    if archive.len() > MAX_ZIP_ENTRIES {
+    if archive.len() > max_entries {
         bail!(
-            "archive has {} entries; the limit is {MAX_ZIP_ENTRIES}",
+            "archive has {} entries; the limit is {max_entries}",
             archive.len()
         );
     }
+    let mut declared_total = 0u64;
     let mut total = 0u64;
     let mut extracted = 0usize;
     let mut seen = HashSet::new();
@@ -339,16 +461,16 @@ fn extract_zip(source: &Path, destination: &Path) -> Result<()> {
         {
             bail!("archive entry `{}` is a symbolic link", entry.name());
         }
-        if entry.size() > MAX_ZIP_FILE_BYTES {
+        if entry.size() > max_file_bytes {
             bail!(
-                "archive entry `{}` is {} bytes; the limit is {MAX_ZIP_FILE_BYTES}",
+                "archive entry `{}` is {} bytes; the limit is {max_file_bytes}",
                 entry.name(),
                 entry.size()
             );
         }
-        total = total.saturating_add(entry.size());
-        if total > MAX_ZIP_TOTAL_BYTES {
-            bail!("archive expands beyond {MAX_ZIP_TOTAL_BYTES} bytes");
+        declared_total = declared_total.saturating_add(entry.size());
+        if declared_total > max_total_bytes {
+            bail!("archive expands beyond {max_total_bytes} bytes");
         }
         let target = clean_join(destination, &relative)
             .ok_or_else(|| anyhow::anyhow!("unsafe archive path `{}`", entry.name()))?;
@@ -358,18 +480,18 @@ fn extract_zip(source: &Path, destination: &Path) -> Result<()> {
         let mode = entry.unix_mode();
         let mut output =
             File::create(&target).with_context(|| format!("creating {}", target.display()))?;
-        let mut limited = std::io::Read::take(&mut entry, MAX_ZIP_FILE_BYTES + 1);
+        let mut limited = std::io::Read::take(&mut entry, max_file_bytes.saturating_add(1));
         let written = io::copy(&mut limited, &mut output)
             .with_context(|| format!("extracting {}", entry.name()))?;
-        if written > MAX_ZIP_FILE_BYTES {
+        if written > max_file_bytes {
             bail!(
-                "archive entry `{}` expands beyond {MAX_ZIP_FILE_BYTES} bytes",
+                "archive entry `{}` expands beyond {max_file_bytes} bytes",
                 entry.name()
             );
         }
         total = total.saturating_add(written);
-        if total > MAX_ZIP_TOTAL_BYTES {
-            bail!("archive expands beyond {MAX_ZIP_TOTAL_BYTES} bytes");
+        if total > max_total_bytes {
+            bail!("archive expands beyond {max_total_bytes} bytes");
         }
         extracted += 1;
         drop(output);
@@ -518,10 +640,15 @@ pub fn import_path_many(
         extract_zip(source, staging.path())?;
         staging.path().to_path_buf()
     } else if source.is_file() && asset::is_markdown_path(source) {
-        let file_name = source
-            .file_name()
-            .ok_or_else(|| anyhow::anyhow!("input has no file name"))?;
-        fs::copy(source, staging.path().join(file_name))?;
+        let staged = if kind == Kind::Skill {
+            staging.path().join("SKILL.md")
+        } else {
+            let file_name = source
+                .file_name()
+                .ok_or_else(|| anyhow::anyhow!("input has no file name"))?;
+            staging.path().join(file_name)
+        };
+        fs::copy(source, staged)?;
         staging.path().to_path_buf()
     } else {
         bail!(
@@ -845,9 +972,85 @@ mod tests {
         writer.start_file("../escape.md", options).unwrap();
         writer.write_all(b"bad").unwrap();
         writer.finish().unwrap();
-        let staging = tempfile::tempdir().unwrap();
-        assert!(extract_zip(&out, staging.path()).is_err());
-        assert!(!work.path().join("escape.md").exists());
+        let staging_parent = work.path().join("staging");
+        fs::create_dir_all(&staging_parent).unwrap();
+        let staging = staging_parent.join("root");
+        fs::create_dir_all(&staging).unwrap();
+        assert!(extract_zip(&out, &staging).is_err());
+        assert!(!staging_parent.join("escape.md").exists());
+        assert!(!staging.join("escape.md").exists());
+    }
+
+    #[test]
+    fn rejects_zip_absolute_path_entry() {
+        let work = tempfile::tempdir().unwrap();
+        let out = work.path().join("absolute.zip");
+        let escaped = work.path().join("escaped.md");
+        let entry_name = escaped.to_string_lossy().replace('\\', "/");
+        let file = File::create(&out).unwrap();
+        let mut writer = ZipWriter::new(file);
+        writer
+            .start_file(entry_name, SimpleFileOptions::default())
+            .unwrap();
+        writer.write_all(b"bad").unwrap();
+        writer.finish().unwrap();
+        let staging = work.path().join("staging/root");
+        fs::create_dir_all(&staging).unwrap();
+        let error = extract_zip(&out, &staging).unwrap_err();
+        assert!(error.to_string().contains("archive"), "{error}");
+        assert!(!escaped.exists());
+        assert_eq!(fs::read_dir(&staging).unwrap().count(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_zip_symlink_entry() {
+        let work = tempfile::tempdir().unwrap();
+        let out = work.path().join("symlink.zip");
+        let file = File::create(&out).unwrap();
+        let mut writer = ZipWriter::new(file);
+        writer
+            .add_symlink("link.md", "/etc/passwd", SimpleFileOptions::default())
+            .unwrap();
+        writer.finish().unwrap();
+        let staging = work.path().join("staging/root");
+        fs::create_dir_all(&staging).unwrap();
+        let error = extract_zip(&out, &staging).unwrap_err();
+        assert!(error.to_string().contains("symbolic link"), "{error}");
+        assert!(fs::symlink_metadata(staging.join("link.md")).is_err());
+    }
+
+    #[test]
+    fn zip_limits_count_each_entry_once() {
+        let work = tempfile::tempdir().unwrap();
+        let out = work.path().join("two.zip");
+        let file = File::create(&out).unwrap();
+        let mut writer = ZipWriter::new(file);
+        let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+        for name in ["a.txt", "b.txt"] {
+            writer.start_file(name, options).unwrap();
+            writer.write_all(b"0123456789").unwrap();
+        }
+        writer.finish().unwrap();
+
+        let exact = work.path().join("exact");
+        extract_zip_with_limits(&out, &exact, 2, 10, 20).unwrap();
+        assert_eq!(fs::read(exact.join("a.txt")).unwrap(), b"0123456789");
+        assert_eq!(fs::read(exact.join("b.txt")).unwrap(), b"0123456789");
+
+        let too_small = work.path().join("too-small");
+        let error = extract_zip_with_limits(&out, &too_small, 2, 10, 19).unwrap_err();
+        assert!(error.to_string().contains("expands beyond 19"), "{error}");
+
+        let file_limit = work.path().join("file-limit");
+        assert!(extract_zip_with_limits(&out, &file_limit, 2, 9, 20).is_err());
+
+        let entry_limit = work.path().join("entry-limit");
+        let error = extract_zip_with_limits(&out, &entry_limit, 1, 10, 20).unwrap_err();
+        assert!(
+            error.to_string().contains("archive has 2 entries"),
+            "{error}"
+        );
     }
 
     #[test]
@@ -1236,5 +1439,131 @@ mod tests {
         }));
         assert!(!first.path().join("bad").exists());
         assert!(!second.path().join("bad").exists());
+    }
+
+    #[test]
+    fn export_refuses_to_replace_its_own_source() {
+        let work = tempfile::tempdir().unwrap();
+        let root = work.path().join("skills");
+        fs::create_dir_all(&root).unwrap();
+        let manifest = setup_skill(&root);
+        let skill = asset(&manifest);
+        let trash = work.path().join("trash");
+
+        let error = export_asset(&skill, &root, Format::Dir, true, &trash)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("own source"), "{error}");
+        assert!(manifest.is_file());
+        assert!(root.join("demo/scripts/run.sh").is_file());
+        assert!(!root.join("demo/demo").exists());
+
+        let nested = root.join("demo/out");
+        let error = export_asset(&skill, &nested, Format::Dir, true, &trash)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("own source"), "{error}");
+        assert!(root.join("demo/scripts/run.sh").is_file());
+        assert!(!nested.exists());
+
+        let zip_inside = root.join("demo");
+        let error = export_asset(&skill, &zip_inside, Format::Zip, true, &trash)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("own source"), "{error}");
+        assert!(root.join("demo/scripts/run.sh").is_file());
+
+        let flat = work.path().join("flat.md");
+        let flat_contents =
+            "---\nname: flat\ndescription: Use when flat\n---\n\nA long enough body.";
+        fs::write(&flat, flat_contents).unwrap();
+        let flat_asset = Asset::load(&flat, Kind::Agent, "test").unwrap();
+        let error = export_asset(&flat_asset, &flat, Format::Dir, true, &trash)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("own source"), "{error}");
+        assert_eq!(fs::read_to_string(&flat).unwrap(), flat_contents);
+
+        #[cfg(unix)]
+        {
+            let link = work.path().join("linked");
+            std::os::unix::fs::symlink(work.path(), &link).unwrap();
+            let via_link = link.join("flat.md");
+            let error = export_asset(&flat_asset, &via_link, Format::Dir, true, &trash)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("own source"), "{error}");
+            assert_eq!(fs::read_to_string(&flat).unwrap(), flat_contents);
+        }
+    }
+
+    #[test]
+    fn failed_force_export_leaves_existing_destination_intact() {
+        let work = tempfile::tempdir().unwrap();
+        let source = work.path().join("source.md");
+        fs::write(
+            &source,
+            "---\nname: flat\ndescription: Use when flat\n---\n\nA long enough body.",
+        )
+        .unwrap();
+        let flat_asset = Asset::load(&source, Kind::Agent, "test").unwrap();
+        let destination_root = work.path().join("out");
+        fs::create_dir_all(&destination_root).unwrap();
+        let destination = destination_root.join("flat.md");
+        fs::write(&destination, "KEEP-ME").unwrap();
+        fs::remove_file(&source).unwrap();
+
+        let error = export_asset(
+            &flat_asset,
+            &destination_root,
+            Format::Dir,
+            true,
+            &work.path().join("trash"),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("copying"), "{error}");
+        assert_eq!(fs::read_to_string(&destination).unwrap(), "KEEP-ME");
+        let leftovers = fs::read_dir(&destination_root)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".arsenal-export-")
+            })
+            .count();
+        assert_eq!(leftovers, 0);
+    }
+
+    #[test]
+    fn imports_flat_markdown_as_skill_bundle() {
+        let work = tempfile::tempdir().unwrap();
+        let file = work.path().join("input.md");
+        let contents = "---\nname: flat-import\ndescription: Use when importing flat skills\n---\n\nA long enough body for the flat skill.";
+        fs::write(&file, contents).unwrap();
+        let dest = tempfile::tempdir().unwrap();
+        let source = Source::new(Kind::Skill, dest.path().to_string_lossy());
+        let report = import_path(
+            &file,
+            Kind::Skill,
+            &source,
+            Conflict::Skip,
+            false,
+            false,
+            &LintCfg::default(),
+            &crate::config::HistoryCfg::default(),
+            &work.path().join("history"),
+            &work.path().join("trash"),
+        )
+        .unwrap();
+        assert_eq!(report.failed, 0);
+        assert_eq!(report.imported.len(), 1);
+        assert_eq!(report.imported[0].name, "flat-import");
+        assert_eq!(report.imported[0].action, "imported");
+        let installed = dest.path().join("flat-import/SKILL.md");
+        assert!(installed.is_file());
+        assert_eq!(fs::read_to_string(&installed).unwrap(), contents);
     }
 }

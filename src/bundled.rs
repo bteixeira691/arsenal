@@ -5,6 +5,7 @@
 //! depending on the working directory or a network fetch.
 
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
@@ -62,7 +63,22 @@ pub struct Destination {
 
 /// Compare the installed `<root>/<skill>/SKILL.md` bytes with the embedded skill.
 pub fn destination_status(root: &Path, skill: &BundledSkill) -> BundledStatus {
-    let path = root.join(skill.name).join("SKILL.md");
+    let directory = root.join(skill.name);
+    match fs::symlink_metadata(&directory) {
+        Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_dir() => {
+            return BundledStatus::Outdated;
+        }
+        Ok(_) => {}
+        Err(_) => return BundledStatus::Missing,
+    }
+    let path = directory.join("SKILL.md");
+    match fs::symlink_metadata(&path) {
+        Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_file() => {
+            return BundledStatus::Outdated;
+        }
+        Ok(_) => {}
+        Err(_) => return BundledStatus::Missing,
+    }
     match fs::read(&path) {
         Ok(bytes) if bytes == skill.content.as_bytes() => BundledStatus::Current,
         Ok(_) => BundledStatus::Outdated,
@@ -118,14 +134,108 @@ pub fn skill_destinations() -> Vec<Destination> {
 pub fn install(skill: &BundledSkill, root: &Path, force: bool) -> Result<PathBuf> {
     let directory = root.join(skill.name);
     let path = directory.join("SKILL.md");
-    if path.exists() && !force {
+
+    let directory_exists = match fs::symlink_metadata(&directory) {
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            bail!(
+                "{} is a symbolic link; refusing to install through it",
+                directory.display()
+            );
+        }
+        Ok(metadata) if !metadata.is_dir() => {
+            bail!("{} is not a directory", directory.display());
+        }
+        Ok(_) => true,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Err(error) => {
+            return Err(error).with_context(|| format!("checking {}", directory.display()));
+        }
+    };
+
+    if directory_exists {
+        match fs::symlink_metadata(&path) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                bail!(
+                    "{} is a symbolic link; refusing to install through it",
+                    path.display()
+                );
+            }
+            Ok(metadata) if !metadata.is_file() => {
+                bail!("{} is not a regular file", path.display());
+            }
+            Ok(_) if !force => {
+                bail!(
+                    "{} already exists (use --force to overwrite)",
+                    path.display()
+                );
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(error).with_context(|| format!("checking {}", path.display()));
+            }
+        }
+    }
+
+    fs::create_dir_all(&directory).with_context(|| format!("creating {}", directory.display()))?;
+    // Re-check after ensuring the directory exists so a symlink swapped in
+    // underneath us is never followed.
+    if fs::symlink_metadata(&directory).is_ok_and(|metadata| metadata.file_type().is_symlink()) {
         bail!(
-            "{} already exists (use --force to overwrite)",
+            "{} is a symbolic link; refusing to install through it",
+            directory.display()
+        );
+    }
+    if fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.file_type().is_symlink()) {
+        bail!(
+            "{} is a symbolic link; refusing to install through it",
             path.display()
         );
     }
-    fs::create_dir_all(&directory).with_context(|| format!("creating {}", directory.display()))?;
-    fs::write(&path, skill.content).with_context(|| format!("writing {}", path.display()))?;
+
+    let mut temporary = tempfile::NamedTempFile::new_in(&directory)
+        .with_context(|| format!("staging in {}", directory.display()))?;
+    temporary
+        .write_all(skill.content.as_bytes())
+        .with_context(|| format!("writing {}", path.display()))?;
+    temporary
+        .as_file()
+        .sync_all()
+        .with_context(|| format!("syncing {}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::symlink_metadata(&path)
+            .ok()
+            .filter(|metadata| metadata.is_file() && !metadata.file_type().is_symlink())
+            .map(|metadata| metadata.permissions().mode() & 0o777)
+            .unwrap_or(0o644);
+        temporary
+            .as_file()
+            .set_permissions(fs::Permissions::from_mode(mode))
+            .with_context(|| format!("setting permissions on {}", path.display()))?;
+        temporary
+            .persist(&path)
+            .map_err(|error| error.error)
+            .with_context(|| format!("writing {}", path.display()))?;
+    }
+    #[cfg(windows)]
+    {
+        if path.exists() {
+            fs::remove_file(&path).with_context(|| format!("replacing {}", path.display()))?;
+        }
+        temporary
+            .persist(&path)
+            .map_err(|error| error.error)
+            .with_context(|| format!("writing {}", path.display()))?;
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        temporary
+            .persist(&path)
+            .map_err(|error| error.error)
+            .with_context(|| format!("writing {}", path.display()))?;
+    }
     Ok(path)
 }
 
@@ -239,5 +349,66 @@ mod tests {
             assert_eq!(destination_status(&root, skill), BundledStatus::Current);
         }
         assert_eq!(destination_bundle_status(&root), BundledStatus::Current);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refuses_to_overwrite_through_symlinked_skill_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("skills");
+        let skill = &SKILLS[0];
+        let directory = root.join(skill.name);
+        fs::create_dir_all(&directory).unwrap();
+        let victim = temp.path().join("victim.md");
+        fs::write(&victim, "VICTIM").unwrap();
+        let link = directory.join("SKILL.md");
+        std::os::unix::fs::symlink(&victim, &link).unwrap();
+
+        let error = install(skill, &root, true).unwrap_err().to_string();
+        assert!(error.contains("symbolic link"), "{error}");
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "VICTIM");
+        assert!(
+            fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+
+        let error = install(skill, &root, false).unwrap_err().to_string();
+        assert!(error.contains("symbolic link"), "{error}");
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "VICTIM");
+
+        fs::write(&victim, skill.content).unwrap();
+        assert_eq!(destination_status(&root, skill), BundledStatus::Outdated);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refuses_to_install_through_symlinked_skill_directory() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("skills");
+        fs::create_dir_all(&root).unwrap();
+        let skill = &SKILLS[0];
+        let victim_dir = temp.path().join("victim");
+        fs::create_dir_all(&victim_dir).unwrap();
+        let victim = victim_dir.join("SKILL.md");
+        fs::write(&victim, "VICTIM").unwrap();
+        let link = root.join(skill.name);
+        std::os::unix::fs::symlink(&victim_dir, &link).unwrap();
+
+        let error = install(skill, &root, true).unwrap_err().to_string();
+        assert!(error.contains("symbolic link"), "{error}");
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "VICTIM");
+        assert!(
+            fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+
+        let error = install(skill, &root, false).unwrap_err().to_string();
+        assert!(error.contains("symbolic link"), "{error}");
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "VICTIM");
+        assert_eq!(destination_status(&root, skill), BundledStatus::Outdated);
     }
 }

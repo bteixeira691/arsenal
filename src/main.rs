@@ -299,7 +299,7 @@ enum Command {
         /// Destination integration id: omp, claude, opencode, codex, pi, gemini, agents
         #[arg(long, value_name = "ID")]
         integration: Option<String>,
-        /// Destination root (overrides --integration)
+        /// Destination root (mutually exclusive with --integration)
         #[arg(long, value_name = "PATH")]
         dest: Option<PathBuf>,
         /// Emit JSON
@@ -359,7 +359,7 @@ enum Command {
         /// Integration id (repeatable; `all` targets every supporting integration)
         #[arg(long, value_name = "ID")]
         integration: Vec<String>,
-        /// Destination skills root (overrides --integration)
+        /// Destination skills root (mutually exclusive with --integration)
         #[arg(long, value_name = "PATH")]
         dest: Option<PathBuf>,
         /// Overwrite an existing copy
@@ -462,7 +462,7 @@ fn run(cli: Cli) -> Result<()> {
     match cli.command {
         Some(Command::Integrations { json }) => integrations_command(json),
         Some(Command::Config { action }) => config_command(&action, &config_path),
-        Some(Command::Sources { action }) => sources_command(&action, &config_path),
+        Some(Command::Sources { action }) => sources_command(&action, &config_path, &cli.roots),
         Some(Command::List {
             json,
             kind,
@@ -1017,16 +1017,30 @@ fn bundled_command(
             integrations::ids()
         );
     }
-    let mut installed = Vec::new();
-    for root in &roots {
-        let all_current = bundled::SKILLS.iter().all(|skill| {
-            bundled::destination_status(root, skill) == bundled::BundledStatus::Current
-        });
-        if !force && all_current {
+    let root_current: Vec<bool> = roots
+        .iter()
+        .map(|root| {
+            bundled::SKILLS.iter().all(|skill| {
+                bundled::destination_status(root, skill) == bundled::BundledStatus::Current
+            })
+        })
+        .collect();
+    if !force && root_current.iter().all(|current| *current) {
+        if let [root] = roots.as_slice() {
             anyhow::bail!(
                 "bundled skills in {} are already current (use --force to reinstall)",
                 root.display()
             );
+        }
+        anyhow::bail!(
+            "bundled skills are already current in all {} destinations (use --force to reinstall)",
+            roots.len()
+        );
+    }
+    let mut installed = Vec::new();
+    for (root, root_current) in roots.iter().zip(root_current) {
+        if !force && root_current {
+            continue;
         }
         for skill in bundled::SKILLS {
             let status = bundled::destination_status(root, skill);
@@ -1297,13 +1311,17 @@ fn sync_command(
                 println!("  error: {error}");
             }
         }
-        println!(
-            "{} synced, {} skipped, {} failed{}",
-            report.synced,
-            report.skipped,
-            report.failed,
-            if report.dry_run { " (dry run)" } else { "" }
-        );
+        if report.dry_run {
+            println!(
+                "{} planned, {} skipped, {} failed (dry run)",
+                report.planned, report.skipped, report.failed
+            );
+        } else {
+            println!(
+                "{} synced, {} skipped, {} failed",
+                report.synced, report.skipped, report.failed
+            );
+        }
     }
     if report.failed > 0 {
         std::process::exit(1);
@@ -2011,20 +2029,31 @@ fn remove_asset(cfg: &Config, query: Option<&str>, kind: Option<Kind>, purge: bo
         io::stdin()
             .read_line(&mut line)
             .context("reading selection")?;
-        let line = line.trim();
-        if line.is_empty() {
+        let Some(position) = parse_remove_selection(&line, candidates.len())? else {
             println!("cancelled");
             return Ok(());
-        }
-        let index: usize = line
-            .parse()
-            .with_context(|| format!("invalid selection `{line}`"))?;
-        *candidates
-            .get(index.saturating_sub(1))
-            .ok_or_else(|| anyhow::anyhow!("selection {index} is out of range"))?
+        };
+        candidates[position]
     };
 
     remove_selected(cfg, selected, purge)
+}
+
+/// Parse a one-based interactive selection. Returns `None` for an empty line
+/// (cancel), and rejects zero or out-of-range numbers instead of wrapping.
+fn parse_remove_selection(line: &str, count: usize) -> Result<Option<usize>> {
+    let line = line.trim();
+    if line.is_empty() {
+        return Ok(None);
+    }
+    let index: usize = line
+        .parse()
+        .with_context(|| format!("invalid selection `{line}`"))?;
+    let position = index
+        .checked_sub(1)
+        .filter(|position| *position < count)
+        .ok_or_else(|| anyhow::anyhow!("selection {index} is out of range (expected 1-{count})"))?;
+    Ok(Some(position))
 }
 
 fn remove_selected(cfg: &Config, asset: &Asset, purge: bool) -> Result<()> {
@@ -2052,10 +2081,10 @@ fn remove_selected(cfg: &Config, asset: &Asset, purge: bool) -> Result<()> {
     Ok(())
 }
 
-fn sources_command(action: &SourcesAction, config_path: &Path) -> Result<()> {
+fn sources_command(action: &SourcesAction, config_path: &Path, roots: &[String]) -> Result<()> {
     match action {
         SourcesAction::List { json, all } => {
-            let (config, warnings) = load_config(config_path, &[])?;
+            let (config, warnings) = load_config_read_only(config_path, roots)?;
             for warning in warnings {
                 eprintln!("warning: {warning}");
             }
@@ -2085,7 +2114,13 @@ fn sources_command(action: &SourcesAction, config_path: &Path) -> Result<()> {
             }
         }
         SourcesAction::Prune { dry_run, json } => {
-            let (_, warnings) = load_config(config_path, &[])?;
+            // Prune edits persisted config files, so ephemeral `--root`
+            // overrides do not apply; dry runs must not create a default config.
+            let (_, warnings) = if *dry_run {
+                load_config_read_only(config_path, &[])?
+            } else {
+                load_config(config_path, &[])?
+            };
             for warning in warnings {
                 eprintln!("warning: {warning}");
             }
@@ -2218,10 +2253,23 @@ fn config_command(action: &ConfigAction, path: &Path) -> Result<()> {
 /// Load configuration, creating a documented default on first run. Scan and
 /// parse problems that are non-fatal come back as warnings.
 fn load_config(path: &Path, roots: &[String]) -> Result<(Config, Vec<String>)> {
+    load_config_inner(path, roots, true)
+}
+
+/// Load configuration without creating a default file when it is missing.
+fn load_config_read_only(path: &Path, roots: &[String]) -> Result<(Config, Vec<String>)> {
+    load_config_inner(path, roots, false)
+}
+
+fn load_config_inner(
+    path: &Path,
+    roots: &[String],
+    create_default: bool,
+) -> Result<(Config, Vec<String>)> {
     let mut extra_warnings = Vec::new();
     let (mut cfg, warnings) = if path.exists() {
         config::load(path)?
-    } else {
+    } else if create_default {
         let cfg = Config::default();
         let mut warnings = Vec::new();
         match config::write_default(path, false) {
@@ -2235,6 +2283,14 @@ fn load_config(path: &Path, roots: &[String]) -> Result<(Config, Vec<String>)> {
             )),
         }
         (cfg, warnings)
+    } else {
+        (
+            Config::default(),
+            vec![format!(
+                "configuration {} does not exist; using built-in defaults",
+                path.display()
+            )],
+        )
     };
     extra_warnings.extend(warnings);
 

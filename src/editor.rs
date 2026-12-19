@@ -17,10 +17,10 @@ pub fn open(path: &Path, line: usize, cfg: &Editor) -> Result<()> {
             .unwrap_or_else(|| "vi".into())
     };
 
-    let mut words = command.split_whitespace();
-    let program = words.next().context("editor command is empty")?;
+    let words = split_command(&command)?;
+    let (program, command_args) = words.split_first().context("editor command is empty")?;
     let mut process = Command::new(program);
-    process.args(words);
+    process.args(command_args);
 
     let args = if cfg.args.is_empty() {
         vec!["+{line}".to_string(), "{file}".to_string()]
@@ -49,6 +49,68 @@ pub fn open(path: &Path, line: usize, cfg: &Editor) -> Result<()> {
         bail!("editor `{command}` exited with {status}");
     }
     Ok(())
+}
+
+fn split_command(command: &str) -> Result<Vec<String>> {
+    let mut words = Vec::new();
+    let mut current = String::new();
+    let mut has_token = false;
+    let mut quote: Option<char> = None;
+    let mut chars = command.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match quote {
+            Some(active) => {
+                if ch == active {
+                    quote = None;
+                } else if ch == '\\' && active == '"' {
+                    match chars.peek().copied() {
+                        Some(next @ ('"' | '\\' | '$' | '`' | '\n')) => {
+                            chars.next();
+                            if next != '\n' {
+                                current.push(next);
+                            }
+                        }
+                        _ => current.push('\\'),
+                    }
+                } else {
+                    current.push(ch);
+                }
+            }
+            None => match ch {
+                '\'' | '"' => {
+                    quote = Some(ch);
+                    has_token = true;
+                }
+                '\\' => match chars.next() {
+                    Some(next) => {
+                        current.push(next);
+                        has_token = true;
+                    }
+                    None => {
+                        current.push('\\');
+                        has_token = true;
+                    }
+                },
+                ch if ch.is_whitespace() => {
+                    if has_token {
+                        words.push(std::mem::take(&mut current));
+                        has_token = false;
+                    }
+                }
+                ch => {
+                    current.push(ch);
+                    has_token = true;
+                }
+            },
+        }
+    }
+    if let Some(active) = quote {
+        bail!("unterminated {active} quote in editor command `{command}`");
+    }
+    if has_token {
+        words.push(current);
+    }
+    Ok(words)
 }
 
 fn first_non_empty(values: impl IntoIterator<Item = Option<String>>) -> Option<String> {
@@ -98,6 +160,57 @@ mod tests {
             Some("nvim".into())
         );
         assert_eq!(first_non_empty([None, None]), None);
+    }
+
+    #[test]
+    fn split_command_honors_quotes_and_escapes() {
+        assert_eq!(
+            split_command(r#""/path/with space/editor" --flag "two words" 'single arg' esc\ ape"#)
+                .unwrap(),
+            vec![
+                "/path/with space/editor",
+                "--flag",
+                "two words",
+                "single arg",
+                "esc ape"
+            ]
+        );
+        assert_eq!(
+            split_command(r#"editor "quoted \"value\" and \\" ''"#).unwrap(),
+            vec!["editor", "quoted \"value\" and \\", ""]
+        );
+        assert!(split_command("editor 'unterminated").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn editor_command_quoted_executable_path_runs() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("my editor.sh");
+        let output = dir.path().join("args.txt");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"{}\"\n",
+                output.display()
+            ),
+        )
+        .unwrap();
+        let mut permissions = std::fs::metadata(&script).unwrap().permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&script, permissions).unwrap();
+
+        let file = dir.path().join("note.md");
+        std::fs::write(&file, "x").unwrap();
+        let cfg = Editor {
+            command: format!("'{}'", script.display()),
+            args: Vec::new(),
+        };
+        open(&file, 12, &cfg).unwrap();
+        let written = std::fs::read_to_string(&output).unwrap();
+        assert_eq!(written, format!("+12\n{}\n", file.display()));
     }
 
     #[test]

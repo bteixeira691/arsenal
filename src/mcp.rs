@@ -7,7 +7,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, BufRead, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -336,6 +336,11 @@ impl Server {
         let description = optional_str(args, "description")?.unwrap_or_default();
         let source = self.choose_source_arg(kind, args)?;
         let path = asset::asset_path(&source, kind, &name);
+        if !self.destination_allowed(&path) {
+            return Err(ToolError::invalid(
+                "asset path must stay inside a configured source",
+            ));
+        }
         let _lock = lock_asset(&path)?;
         let existed = path.exists();
         if existed && !optional_bool(args, "overwrite")?.unwrap_or(false) {
@@ -391,6 +396,11 @@ impl Server {
         }
         let assets = self.scan();
         let asset = resolve_asset(&assets, args)?;
+        if !self.destination_allowed(&asset.path) {
+            return Err(ToolError::invalid(
+                "asset path must stay inside a configured source",
+            ));
+        }
         let expected = asset.fingerprint;
         let _lock = lock_asset(&asset.path)?;
         let current = fs::read(&asset.path)
@@ -423,6 +433,11 @@ impl Server {
     fn delete_asset(&self, args: &Value) -> ToolResult {
         let assets = self.scan();
         let asset = resolve_asset(&assets, args)?;
+        if !self.destination_allowed(&asset.path) {
+            return Err(ToolError::invalid(
+                "asset path must stay inside a configured source",
+            ));
+        }
         let purge = optional_bool(args, "purge")?.unwrap_or(false);
         let _lock = lock_asset(&asset.path)?;
         let target = removal_target(asset);
@@ -467,6 +482,16 @@ impl Server {
         }
         let kind = optional_kind(args)?.unwrap_or(Kind::Skill);
         let dest = self.choose_source_arg(kind, args)?.resolved();
+        if !self.destination_allowed(&dest) {
+            return Err(ToolError::invalid(
+                "install destination must stay inside a configured source",
+            ));
+        }
+        if !mcp_install_host_resolves_public(&url) {
+            return Err(ToolError::invalid(
+                "MCP install host does not resolve to a public address; use the CLI for local or private hosts",
+            ));
+        }
         let request = install::Request {
             url,
             kind,
@@ -522,7 +547,7 @@ impl Server {
             asset.is_bundle(),
             from,
             to,
-            true,
+            asset.is_bundle(),
         )
         .map_err(|error| format!("{error:#}"))?;
         Ok(json!({
@@ -536,6 +561,11 @@ impl Server {
     fn restore_version(&self, args: &Value) -> ToolResult {
         let assets = self.scan();
         let asset = resolve_asset(&assets, args)?;
+        if !self.destination_allowed(&asset.path) {
+            return Err(ToolError::invalid(
+                "asset path must stay inside a configured source",
+            ));
+        }
         let version = required_u32(args, "version")?;
         let _lock = lock_asset(&asset.path)?;
         let snapshot = history::restore(
@@ -567,11 +597,11 @@ impl Server {
         })?;
         let force = optional_bool(args, "force")?.unwrap_or(false);
         let destination = config::literal_path(&dest);
-        if !self.destination_allowed(&destination) {
+        let Some(destination) = self.allowed_path(&destination) else {
             return Err(ToolError::invalid(
                 "export destination must be inside a configured source or the Arsenal exports directory",
             ));
-        }
+        };
         let path = transfer::export_asset(asset, &destination, format, force, &config::data_dir())
             .map_err(|error| format!("{error:#}"))?;
         Ok(json!({
@@ -599,6 +629,11 @@ impl Server {
                 "import source must be inside a configured source or the Arsenal exports directory",
             ));
         }
+        let Some(source_path) = resolve_path(&source_path) else {
+            return Err(ToolError::invalid(
+                "import source must be inside a configured source or the Arsenal exports directory",
+            ));
+        };
         let report = transfer::import_path(
             &source_path,
             kind,
@@ -790,6 +825,14 @@ impl Server {
         if targets.is_empty() {
             return Err(ToolError::invalid(
                 "provide at least one `integrations` id or `dest` root",
+            ));
+        }
+        if targets
+            .iter()
+            .any(|target| !self.destination_allowed(&target.resolved()))
+        {
+            return Err(ToolError::invalid(
+                "sync destination must stay inside a configured source",
             ));
         }
         let conflict = transfer::Conflict::parse(
@@ -1016,14 +1059,21 @@ impl Server {
         }))
     }
 
-    fn destination_allowed(&self, path: &Path) -> bool {
+    fn allowed_path(&self, path: &Path) -> Option<PathBuf> {
+        let target = resolve_path(path)?;
         let roots = self.allowed_roots();
-        let target = normalized_path(path);
-        roots.iter().any(|root| target.starts_with(root))
+        roots
+            .iter()
+            .any(|root| target.starts_with(root))
+            .then_some(target)
+    }
+
+    fn destination_allowed(&self, path: &Path) -> bool {
+        self.allowed_path(path).is_some()
     }
 
     fn source_allowed(&self, path: &Path) -> bool {
-        self.destination_allowed(path)
+        self.allowed_path(path).is_some()
     }
 
     fn allowed_roots(&self) -> Vec<PathBuf> {
@@ -1031,11 +1081,13 @@ impl Server {
             .cfg
             .sources
             .iter()
-            .map(|source| canonical(&source.resolved()))
+            .filter_map(|source| resolve_path(&source.resolved()))
             .collect();
         let exports = config::data_dir().join("exports");
         let _ = fs::create_dir_all(&exports);
-        roots.push(canonical(&exports));
+        if let Some(exports) = resolve_path(&exports) {
+            roots.push(exports);
+        }
         roots
     }
 
@@ -1088,12 +1140,20 @@ impl Server {
         dest: Option<String>,
     ) -> std::result::Result<Source, ToolError> {
         if let Some(dest) = dest {
-            let target = canonical(&config::literal_path(&dest));
+            let target = resolve_path(&config::literal_path(&dest)).ok_or_else(|| {
+                ToolError::invalid(format!(
+                    "`{dest}` is not a configured {} source; call list_sources",
+                    kind.as_str()
+                ))
+            })?;
             return self
                 .cfg
                 .sources
                 .iter()
-                .find(|source| source.kind == kind && canonical(&source.resolved()) == target)
+                .find(|source| {
+                    source.kind == kind
+                        && resolve_path(&source.resolved()).as_deref() == Some(target.as_path())
+                })
                 .cloned()
                 .ok_or_else(|| {
                     ToolError::invalid(format!(
@@ -1997,44 +2057,242 @@ fn data_root(name: &str) -> PathBuf {
 }
 fn mcp_install_url_allowed(url: &str) -> bool {
     let url = url.trim();
-    let lower = url.to_ascii_lowercase();
-    if lower.starts_with("file://") {
+    if url.is_empty() || url.chars().any(|c| c.is_control() || c.is_whitespace()) {
         return false;
     }
-    let host = if let Some((_, rest)) = url.split_once("://") {
-        rest.split(['/', ':']).next().unwrap_or("")
-    } else if let Some(rest) = url.strip_prefix("git@") {
-        rest.split(':').next().unwrap_or("")
-    } else {
+    if let Some(rest) = url.strip_prefix("git@") {
+        let host = if let Some(stripped) = rest.strip_prefix('[') {
+            let Some((host, tail)) = stripped.split_once(']') else {
+                return false;
+            };
+            let Some(path) = tail.strip_prefix(':') else {
+                return false;
+            };
+            if path.is_empty() {
+                return false;
+            }
+            host
+        } else {
+            let Some((host, path)) = rest.split_once(':') else {
+                return false;
+            };
+            if host.is_empty() || host.contains('/') || host.contains('@') || path.is_empty() {
+                return false;
+            }
+            host
+        };
+        return host_is_public(host);
+    }
+    let Some((scheme, rest)) = url.split_once("://") else {
         return false;
     };
-    let host = host
-        .trim_start_matches('[')
-        .trim_end_matches(']')
-        .trim_end_matches('.')
-        .to_ascii_lowercase();
-    if host.is_empty()
-        || host == "localhost"
-        || host == "::1"
-        || host == "0.0.0.0"
-        || host.starts_with("127.")
-        || host.starts_with("10.")
-        || host.starts_with("192.168.")
-        || host.starts_with("169.254.")
-        || host.ends_with(".local")
+    if !matches!(
+        scheme.to_ascii_lowercase().as_str(),
+        "http" | "https" | "ssh" | "git"
+    ) {
+        return false;
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') || authority.contains('\\') {
+        return false;
+    }
+    let host = if let Some(stripped) = authority.strip_prefix('[') {
+        let Some((host, tail)) = stripped.split_once(']') else {
+            return false;
+        };
+        if !tail.is_empty() {
+            let Some(port) = tail.strip_prefix(':') else {
+                return false;
+            };
+            if !valid_mcp_port(port) {
+                return false;
+            }
+        }
+        host
+    } else if let Some((host, port)) = authority.split_once(':') {
+        if !valid_mcp_port(port) {
+            return false;
+        }
+        host
+    } else {
+        authority
+    };
+    host_is_public(host)
+}
+
+fn valid_mcp_port(port: &str) -> bool {
+    !port.is_empty()
+        && port.bytes().all(|byte| byte.is_ascii_digit())
+        && port.parse::<u16>().is_ok_and(|port| port != 0)
+}
+
+fn mcp_install_host_resolves_public(url: &str) -> bool {
+    let Some((host, port)) = mcp_install_host_and_port(url) else {
+        return false;
+    };
+    if let Ok(address) = host.parse::<std::net::IpAddr>() {
+        return match address {
+            std::net::IpAddr::V4(address) => ipv4_is_public(address),
+            std::net::IpAddr::V6(address) => ipv6_is_public(address),
+        };
+    }
+    use std::net::ToSocketAddrs;
+    let Ok(addresses) = (host.as_str(), port).to_socket_addrs() else {
+        return false;
+    };
+    let mut resolved = false;
+    for address in addresses {
+        resolved = true;
+        if !match address.ip() {
+            std::net::IpAddr::V4(ip) => ipv4_is_public(ip),
+            std::net::IpAddr::V6(ip) => ipv6_is_public(ip),
+        } {
+            return false;
+        }
+    }
+    resolved
+}
+
+fn mcp_install_host_and_port(url: &str) -> Option<(String, u16)> {
+    let url = url.trim();
+    if let Some(rest) = url.strip_prefix("git@") {
+        let (host, path) = if let Some(stripped) = rest.strip_prefix('[') {
+            let (host, tail) = stripped.split_once(']')?;
+            (host, tail.strip_prefix(':')?)
+        } else {
+            rest.split_once(':')?
+        };
+        if host.is_empty() || path.is_empty() {
+            return None;
+        }
+        return Some((host.trim_end_matches('.').to_ascii_lowercase(), 22));
+    }
+    let (scheme, rest) = url.split_once("://")?;
+    let default_port = match scheme.to_ascii_lowercase().as_str() {
+        "http" => 80,
+        "https" => 443,
+        "ssh" => 22,
+        "git" => 9418,
+        _ => return None,
+    };
+    let authority = rest.split(['/', '?', '#']).next()?;
+    if authority.contains('@') || authority.contains('\\') || authority.is_empty() {
+        return None;
+    }
+    let (host, port) = if let Some(stripped) = authority.strip_prefix('[') {
+        let (host, tail) = stripped.split_once(']')?;
+        let port = if tail.is_empty() {
+            default_port
+        } else {
+            tail.strip_prefix(':')?.parse::<u16>().ok()?
+        };
+        (host, port)
+    } else if let Some((host, port)) = authority.split_once(':') {
+        (host, port.parse::<u16>().ok()?)
+    } else {
+        (authority, default_port)
+    };
+    if host.is_empty() || port == 0 {
+        return None;
+    }
+    Some((host.trim_end_matches('.').to_ascii_lowercase(), port))
+}
+
+fn host_is_public(host: &str) -> bool {
+    let host = host.trim();
+    if host.is_empty() || host.len() > 253 || host.contains(['%', '@', '\\']) {
+        return false;
+    }
+    let host = host.trim_end_matches('.');
+    if host.is_empty() {
+        return false;
+    }
+    let lower = host.to_ascii_lowercase();
+    if lower.contains(':') {
+        let Ok(address) = lower.parse::<std::net::Ipv6Addr>() else {
+            return false;
+        };
+        return ipv6_is_public(address);
+    }
+    if let Ok(address) = lower.parse::<std::net::Ipv4Addr>() {
+        return ipv4_is_public(address);
+    }
+    let labels: Vec<&str> = lower.split('.').collect();
+    if labels.iter().any(|label| label.is_empty()) {
+        return false;
+    }
+    let numeric_token = |label: &str| {
+        label.bytes().all(|byte| byte.is_ascii_digit())
+            || (label.starts_with("0x")
+                && label.len() > 2
+                && label[2..].bytes().all(|byte| byte.is_ascii_hexdigit()))
+    };
+    // Reject shorthand/hex/octal numeric host forms that resolvers expand to
+    // IPv4 addresses (for example `127.1`, `2130706433`, `0x7f000001`).
+    if labels.iter().all(|label| numeric_token(label)) {
+        return false;
+    }
+    if labels.len() < 2 {
+        return false;
+    }
+    if lower == "localhost"
+        || lower.ends_with(".localhost")
+        || lower == "localhost.localdomain"
+        || lower.ends_with(".localhost.localdomain")
+        || lower == "localdomain"
+        || lower.ends_with(".local")
+        || lower == "ip6-localhost"
+        || lower == "ip6-loopback"
     {
         return false;
     }
-    if let Some(rest) = host.strip_prefix("172.")
-        && let Some(octet) = rest
-            .split('.')
-            .next()
-            .and_then(|value| value.parse::<u8>().ok())
-        && (16..=31).contains(&octet)
-    {
+    labels.iter().all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+    })
+}
+
+fn ipv4_is_public(address: std::net::Ipv4Addr) -> bool {
+    let [a, b, c, _] = address.octets();
+    !(a == 0
+        || a == 10
+        || a == 127
+        || a >= 224
+        || (a == 100 && (64..=127).contains(&b))
+        || (a == 169 && b == 254)
+        || (a == 172 && (16..=31).contains(&b))
+        || (a == 192 && b == 168)
+        || (a == 192 && b == 0)
+        || (a == 198 && (b == 18 || b == 19))
+        || (a == 198 && b == 51 && c == 100)
+        || (a == 203 && b == 0 && c == 113))
+}
+
+fn ipv6_is_public(address: std::net::Ipv6Addr) -> bool {
+    if address.is_unspecified() || address.is_loopback() || address.is_multicast() {
         return false;
     }
-    true
+    let segments = address.segments();
+    // Link-local fe80::/10 and unique-local fc00::/7.
+    if segments[0] & 0xffc0 == 0xfe80 || segments[0] & 0xfe00 == 0xfc00 {
+        return false;
+    }
+    // IPv4-compatible (::/96) and IPv4-mapped (::ffff:0:0/96).
+    if segments[0..5].iter().all(|segment| *segment == 0) && matches!(segments[5], 0 | 0xffff) {
+        return false;
+    }
+    // 6to4 (2002::/16), Teredo (2001:0000::/32), and documentation
+    // (2001:db8::/32).
+    if segments[0] == 0x2002 || (segments[0] == 0x2001 && matches!(segments[1], 0x0000 | 0x0db8)) {
+        return false;
+    }
+    // Only global unicast (2000::/3) is routable on the public Internet.
+    segments[0] & 0xe000 == 0x2000
 }
 
 fn read_text_limited(path: &Path) -> std::result::Result<String, ToolError> {
@@ -2179,20 +2437,45 @@ fn canonical(path: &Path) -> PathBuf {
     fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
-fn normalized_path(path: &Path) -> PathBuf {
-    let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
-    if absolute.exists() {
-        return canonical(&absolute);
+/// Resolve a path for boundary checks: make it absolute, resolve `.` and `..`
+/// component-by-component while canonicalizing every existing component to
+/// follow symlinks, and reject dangling or unresolvable symlinks. Returns
+/// `None` if the path cannot be resolved safely.
+fn resolve_path(path: &Path) -> Option<PathBuf> {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir().ok()?.join(path)
+    };
+    let mut resolved = PathBuf::new();
+    for component in absolute.components() {
+        match component {
+            Component::Prefix(prefix) => {
+                resolved = PathBuf::from(prefix.as_os_str());
+            }
+            Component::RootDir => {
+                resolved.push(std::path::MAIN_SEPARATOR_STR);
+            }
+            Component::CurDir => {}
+            Component::ParentDir => {
+                resolved.pop();
+            }
+            Component::Normal(name) => {
+                let candidate = resolved.join(name);
+                match fs::canonicalize(&candidate) {
+                    Ok(canonical) => resolved = canonical,
+                    Err(_) => match fs::symlink_metadata(&candidate) {
+                        Ok(_) => return None,
+                        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                            resolved = candidate;
+                        }
+                        Err(_) => return None,
+                    },
+                }
+            }
+        }
     }
-    let parent = absolute
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    canonical(parent).join(
-        absolute
-            .file_name()
-            .unwrap_or_else(|| std::ffi::OsStr::new("")),
-    )
+    Some(resolved)
 }
 
 fn file_uri(path: &Path) -> String {
@@ -2260,6 +2543,21 @@ mod tests {
         serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap()
     }
 
+    fn call_error(server: &mut Server, name: &str, arguments: Value) -> String {
+        let response = server
+            .handle(&json!({
+                "jsonrpc": "2.0",
+                "id": 7,
+                "method": "tools/call",
+                "params": { "name": name, "arguments": arguments }
+            }))
+            .expect("response");
+        assert!(response.get("error").is_none(), "{response}");
+        let result = &response["result"];
+        assert_eq!(result["isError"], true, "{result}");
+        result["content"][0]["text"].as_str().unwrap().to_string()
+    }
+
     #[test]
     fn initializes_with_latest_protocol() {
         let directory = tempfile::tempdir().unwrap();
@@ -2323,14 +2621,186 @@ mod tests {
     }
 
     #[test]
+    fn mcp_install_host_resolution_rejects_non_public_literals() {
+        assert!(!mcp_install_host_resolves_public("https://127.0.0.1/repo"));
+        assert!(!mcp_install_host_resolves_public("https://[::1]/repo"));
+        assert!(!mcp_install_host_resolves_public("https://localhost/repo"));
+        assert!(mcp_install_host_resolves_public("https://8.8.8.8/repo"));
+        assert!(mcp_install_host_resolves_public(
+            "https://[2606:4700:4700::1111]/repo"
+        ));
+        assert!(!mcp_install_host_resolves_public("file:///tmp/repo"));
+    }
+
+    #[test]
     fn install_url_policy_blocks_local_and_private_hosts() {
-        assert!(mcp_install_url_allowed("https://github.com/owner/repo"));
-        assert!(mcp_install_url_allowed("git@github.com:owner/repo.git"));
-        assert!(!mcp_install_url_allowed("file:///tmp/repo"));
-        assert!(!mcp_install_url_allowed("http://127.0.0.1:8080/x.git"));
-        assert!(!mcp_install_url_allowed("https://192.168.1.2/repo"));
-        assert!(!mcp_install_url_allowed("https://[::1]/repo"));
-        assert!(!mcp_install_url_allowed("https://printer.local/repo"));
+        for allowed in [
+            "https://github.com/owner/repo",
+            "https://github.com/owner/repo.git",
+            "https://github.com:443/owner/repo",
+            "https://github.com./owner/repo",
+            "git@github.com:owner/repo.git",
+            "ssh://github.com/owner/repo.git",
+            "git://github.com/owner/repo.git",
+            "https://8.8.8.8/repo",
+            "https://[2606:4700:4700::1111]/repo",
+            "git@[2606:4700:4700::1111]:owner/repo.git",
+        ] {
+            assert!(
+                mcp_install_url_allowed(allowed),
+                "expected allowed: {allowed}"
+            );
+        }
+        for blocked in [
+            "file:///tmp/repo",
+            "ftp://github.com/owner/repo",
+            "http://127.0.0.1:8080/x.git",
+            "https://192.168.1.2/repo",
+            "https://[::1]/repo",
+            "https://printer.local/repo",
+            "https://user@127.0.0.1/repo",
+            "https://user@localhost/repo",
+            "https://github.com@127.0.0.1/repo",
+            "ssh://git@localhost/repo",
+            "ssh://git@127.0.0.1/repo",
+            "ssh://git@github.com/repo",
+            "ssh://git@[::1]/repo",
+            "git@127.0.0.1:repo",
+            "git@localhost:repo",
+            "git@10.0.0.1:repo",
+            "git@[::1]:repo",
+            "user@github.com:repo",
+            "https://127.1/repo",
+            "https://2130706433/repo",
+            "https://0x7f000001/repo",
+            "https://0177.0.0.1/repo",
+            "https://0x7f.0.0.1/repo",
+            "https://0.0.0.0/repo",
+            "https://10.0.0.1/repo",
+            "https://172.16.0.1/repo",
+            "https://172.31.255.255/repo",
+            "https://169.254.169.254/latest",
+            "https://100.64.0.1/repo",
+            "https://224.0.0.1/repo",
+            "https://255.255.255.255/repo",
+            "https://[::ffff:127.0.0.1]/repo",
+            "https://[::ffff:10.0.0.1]/repo",
+            "https://[fe80::1]/repo",
+            "https://[fc00::1]/repo",
+            "https://[ff02::1]/repo",
+            "https://[::]/repo",
+            "https://localhost./repo",
+            "https://foo.localhost/repo",
+            "https://localhost:8080/repo",
+            "https://[::1]:8080/repo",
+            "https://github.com:99999/repo",
+            "https://github.com:/repo",
+            "https:///repo",
+        ] {
+            assert!(
+                !mcp_install_url_allowed(blocked),
+                "expected blocked: {blocked}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_path_boundary_bypasses_and_symlinks() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().join("skills");
+        let outside = directory.path().join("outside");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        let outside_file = outside.join("CLAUDE.md");
+        fs::write(&outside_file, "original").unwrap();
+        let canonical_root = fs::canonicalize(&root).unwrap();
+        let mut server = server(&root);
+
+        let content = "---\nname: deploy\ndescription: Deploy safely\n---\n\n# Deploy\n\nReview the workspace carefully and report actionable findings.\n";
+        let created = call(
+            &mut server,
+            "create_asset",
+            json!({
+                "kind": "skill",
+                "name": "deploy",
+                "description": "Deploy safely",
+                "content": content
+            }),
+        );
+        let asset_path = created["path"].as_str().unwrap().to_string();
+
+        // Valid path: nonexistent intermediate components followed by `..`
+        // resolve inside the root to a normalized destination.
+        assert_eq!(
+            server.allowed_path(&root.join("unused/../inside-target")),
+            Some(canonical_root.join("inside-target"))
+        );
+        let exported = call(
+            &mut server,
+            "export_asset",
+            json!({
+                "path": asset_path,
+                "dest": root.join("unused/../valid.zip").display().to_string()
+            }),
+        );
+        assert!(canonical_root.join("valid.zip").is_file(), "{exported}");
+        assert!(!root.join("unused").exists());
+
+        // Nonexistent intermediate components plus `..` escaping the root must
+        // be rejected and leave the outside file untouched.
+        let escape = root.join("missing/../../outside/CLAUDE.md");
+        assert!(!server.destination_allowed(&escape));
+        assert!(!server.source_allowed(&escape));
+        let error = call_error(
+            &mut server,
+            "export_asset",
+            json!({
+                "path": asset_path,
+                "dest": escape.display().to_string()
+            }),
+        );
+        assert!(error.contains("export destination"), "{error}");
+        assert_eq!(fs::read_to_string(&outside_file).unwrap(), "original");
+        let error = call_error(
+            &mut server,
+            "import_asset",
+            json!({
+                "path": escape.display().to_string(),
+                "kind": "skill"
+            }),
+        );
+        assert!(error.contains("import source"), "{error}");
+        assert_eq!(fs::read_to_string(&outside_file).unwrap(), "original");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let link_dir = root.join("linked");
+            symlink(&outside, &link_dir).unwrap();
+            assert!(!server.destination_allowed(&link_dir.join("CLAUDE.md")));
+            let error = call_error(
+                &mut server,
+                "export_asset",
+                json!({
+                    "path": asset_path,
+                    "dest": link_dir.join("CLAUDE.md").display().to_string()
+                }),
+            );
+            assert!(error.contains("export destination"), "{error}");
+            assert_eq!(fs::read_to_string(&outside_file).unwrap(), "original");
+            let error = call_error(
+                &mut server,
+                "import_asset",
+                json!({
+                    "path": link_dir.join("CLAUDE.md").display().to_string(),
+                    "kind": "skill"
+                }),
+            );
+            assert!(error.contains("import source"), "{error}");
+            let link_file = root.join("linked.md");
+            symlink(&outside_file, &link_file).unwrap();
+            assert!(!server.source_allowed(&link_file));
+        }
     }
 
     #[test]

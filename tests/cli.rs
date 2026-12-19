@@ -88,6 +88,52 @@ impl Sandbox {
         let output = self.run_ok(args);
         parse_json(&output.stdout, args)
     }
+
+    #[cfg(unix)]
+    fn run_pty(&self, args: &[&str], input: &str) -> Output {
+        use std::io::Write as _;
+        use std::process::Stdio;
+
+        fn shell_quote(value: &str) -> String {
+            format!("'{}'", value.replace('\'', "'\\''"))
+        }
+        let mut argv: Vec<String> = vec![
+            env!("CARGO_BIN_EXE_arsenal").to_string(),
+            "--config".into(),
+            self.config_path().display().to_string(),
+        ];
+        argv.extend(args.iter().map(|arg| (*arg).to_string()));
+        let inner = argv
+            .iter()
+            .map(|arg| shell_quote(arg))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let mut cmd = Command::new("script");
+        cmd.current_dir(self.root());
+        cmd.env("HOME", self.home());
+        cmd.env("XDG_CONFIG_HOME", self.dir.path().join("xdg-config"));
+        cmd.env("XDG_DATA_HOME", self.dir.path().join("xdg-data"));
+        cmd.env("XDG_CACHE_HOME", self.dir.path().join("xdg-cache"));
+        cmd.env_remove("ARSENAL_CONFIG");
+        cmd.env_remove("VISUAL");
+        cmd.env_remove("EDITOR");
+        cmd.arg("-q")
+            .arg("-e")
+            .arg("-c")
+            .arg(inner)
+            .arg("/dev/null");
+        cmd.stdin(Stdio::piped());
+        cmd.stdout(Stdio::piped());
+        cmd.stderr(Stdio::piped());
+        let mut child = cmd.spawn().expect("spawn pty via script");
+        child
+            .stdin
+            .take()
+            .expect("piped stdin")
+            .write_all(input.as_bytes())
+            .expect("write pty input");
+        child.wait_with_output().expect("wait for pty command")
+    }
 }
 
 fn stdout(output: &Output) -> String {
@@ -1019,4 +1065,356 @@ fn mcp_health_uses_visible_sources() {
             .iter()
             .any(|source| source["path"] == custom_s.as_str())
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn remove_interactive_rejects_zero_and_out_of_range() {
+    let sb = Sandbox::new();
+    let root = sb.root().join("skills");
+    let skill_dir = root.join("demo");
+    fs::create_dir_all(&skill_dir).unwrap();
+    let skill_path = skill_dir.join("SKILL.md");
+    fs::write(
+        &skill_path,
+        skill_markdown(
+            "demo",
+            "Use when testing interactive removal",
+            "A sufficiently detailed body for interactive removal testing.",
+        ),
+    )
+    .unwrap();
+    fs::write(
+        sb.config_path(),
+        format!(
+            "[[sources]]\nkind = \"skill\"\npath = {}\n",
+            toml_path(&root)
+        ),
+    )
+    .unwrap();
+
+    let zero = sb.run_pty(&["remove", "--kind", "skill"], "0\n");
+    assert!(
+        !zero.status.success(),
+        "selection 0 must fail:\n{}",
+        stdout(&zero)
+    );
+    assert!(stdout(&zero).contains("out of range"), "{}", stdout(&zero));
+    assert!(skill_path.exists(), "selection 0 must not remove an asset");
+
+    let out_of_range = sb.run_pty(&["remove", "--kind", "skill"], "2\n");
+    assert!(
+        !out_of_range.status.success(),
+        "out-of-range selection must fail:\n{}",
+        stdout(&out_of_range)
+    );
+    assert!(skill_path.exists(), "out-of-range must not remove an asset");
+
+    let cancelled = sb.run_pty(&["remove", "--kind", "skill"], "\n");
+    assert!(cancelled.status.success(), "{}", stdout(&cancelled));
+    assert!(
+        stdout(&cancelled).contains("cancelled"),
+        "{}",
+        stdout(&cancelled)
+    );
+    assert!(skill_path.exists(), "empty selection must cancel");
+
+    let selected = sb.run_pty(&["remove", "--kind", "skill"], "1\n");
+    assert!(selected.status.success(), "{}", stdout(&selected));
+    assert!(!skill_path.exists(), "selection 1 must remove the asset");
+}
+
+#[test]
+fn bundled_multi_destination_skips_current_roots_and_is_order_independent() {
+    let repo_skills = Path::new(env!("CARGO_MANIFEST_DIR")).join("skills");
+    let embedded = fs::read_to_string(repo_skills.join("discovery-skills/SKILL.md")).unwrap();
+    let creator = fs::read_to_string(repo_skills.join("skill-creator/SKILL.md")).unwrap();
+
+    for reverse in [false, true] {
+        let sb = Sandbox::new();
+        sb.run_ok(&["bundled", "--integration", "pi", "--json"]);
+        let pi_root = sb.home().join(".pi/agent/skills");
+        let codex_root = sb.home().join(".codex/skills");
+        fs::create_dir_all(codex_root.join("discovery-skills")).unwrap();
+        fs::write(codex_root.join("discovery-skills/SKILL.md"), "stale\n").unwrap();
+
+        let args: &[&str] = if reverse {
+            &[
+                "bundled",
+                "--integration",
+                "codex",
+                "--integration",
+                "pi",
+                "--json",
+            ]
+        } else {
+            &[
+                "bundled",
+                "--integration",
+                "pi",
+                "--integration",
+                "codex",
+                "--json",
+            ]
+        };
+        let installed = sb.json(args);
+        let entries = installed.as_array().unwrap();
+        assert_eq!(entries.len(), 2, "reverse={reverse}: {installed}");
+        let paths: Vec<PathBuf> = entries
+            .iter()
+            .map(|entry| PathBuf::from(entry["path"].as_str().unwrap()))
+            .collect();
+        assert!(
+            paths.iter().all(|path| path.starts_with(&codex_root)),
+            "reverse={reverse}: {paths:?}"
+        );
+        assert!(
+            paths.contains(&codex_root.join("discovery-skills/SKILL.md")),
+            "{paths:?}"
+        );
+        assert!(
+            paths.contains(&codex_root.join("skill-creator/SKILL.md")),
+            "{paths:?}"
+        );
+        assert_eq!(
+            fs::read_to_string(codex_root.join("discovery-skills/SKILL.md")).unwrap(),
+            embedded
+        );
+        assert_eq!(
+            fs::read_to_string(codex_root.join("skill-creator/SKILL.md")).unwrap(),
+            creator
+        );
+        assert_eq!(
+            fs::read_to_string(pi_root.join("discovery-skills/SKILL.md")).unwrap(),
+            embedded
+        );
+        assert_eq!(
+            fs::read_to_string(pi_root.join("skill-creator/SKILL.md")).unwrap(),
+            creator
+        );
+
+        let again = sb.run_fail(args);
+        assert!(
+            stderr(&again).contains("already current"),
+            "reverse={reverse}: {}",
+            stderr(&again)
+        );
+    }
+
+    let sb = Sandbox::new();
+    sb.run_ok(&["bundled", "--integration", "pi", "--json"]);
+    let pi_root = sb.home().join(".pi/agent/skills");
+    let installed = sb.json(&["bundled", "--integration", "all", "--json"]);
+    let entries = installed.as_array().unwrap();
+    assert_eq!(entries.len(), 12, "{installed}");
+    let paths: Vec<PathBuf> = entries
+        .iter()
+        .map(|entry| PathBuf::from(entry["path"].as_str().unwrap()))
+        .collect();
+    assert!(
+        paths.iter().all(|path| !path.starts_with(&pi_root)),
+        "{paths:?}"
+    );
+    assert_eq!(
+        fs::read_to_string(pi_root.join("discovery-skills/SKILL.md")).unwrap(),
+        embedded
+    );
+    assert_eq!(
+        fs::read_to_string(pi_root.join("skill-creator/SKILL.md")).unwrap(),
+        creator
+    );
+}
+
+#[test]
+fn sync_dry_run_human_summary_reports_planned_count() {
+    let sb = Sandbox::new();
+    let root = sb.root().join("skills");
+    let skill_dir = root.join("deploy");
+    fs::create_dir_all(&skill_dir).unwrap();
+    fs::write(
+        skill_dir.join("SKILL.md"),
+        skill_markdown(
+            "deploy",
+            "Use when testing dry-run sync output",
+            "A sufficiently detailed body for dry-run sync output testing.",
+        ),
+    )
+    .unwrap();
+    fs::write(
+        sb.config_path(),
+        format!(
+            "[[sources]]\nkind = \"skill\"\npath = {}\n",
+            toml_path(&root)
+        ),
+    )
+    .unwrap();
+    let target = sb.root().join("target");
+    let target_s = target.display().to_string();
+
+    let dry = sb.run_ok(&[
+        "sync",
+        "deploy",
+        "--kind",
+        "skill",
+        "--dest",
+        &target_s,
+        "--dry-run",
+    ]);
+    let dry_text = stdout(&dry);
+    assert!(dry_text.contains("1 planned"), "{dry_text}");
+    assert!(!dry_text.contains("0 synced"), "{dry_text}");
+    assert!(dry_text.contains("(dry run)"), "{dry_text}");
+    assert!(!target.exists(), "dry run must not write to destination");
+
+    let json = sb.json(&[
+        "sync",
+        "deploy",
+        "--kind",
+        "skill",
+        "--dest",
+        &target_s,
+        "--dry-run",
+        "--json",
+    ]);
+    assert_eq!(json["dry_run"].as_bool(), Some(true));
+    assert_eq!(json["planned"].as_u64(), Some(1));
+    assert_eq!(json["synced"].as_u64(), Some(0));
+    assert!(!target.exists(), "dry run must not write to destination");
+
+    let synced = sb.run_ok(&["sync", "deploy", "--kind", "skill", "--dest", &target_s]);
+    let synced_text = stdout(&synced);
+    assert!(synced_text.contains("1 synced"), "{synced_text}");
+    assert!(!synced_text.contains("planned"), "{synced_text}");
+}
+
+#[test]
+fn sources_read_only_commands_do_not_create_missing_config() {
+    let sb = Sandbox::new();
+    assert!(!sb.config_path().exists());
+
+    let list = sb.run_ok(&["sources", "list", "--json"]);
+    let listed = parse_json(&list.stdout, &["sources", "list", "--json"]);
+    assert!(listed.is_array(), "{listed}");
+    assert!(
+        !sb.config_path().exists(),
+        "sources list must not create a default config"
+    );
+
+    let dry = sb.run_ok(&["sources", "prune", "--dry-run", "--json"]);
+    let dry_json = parse_json(&dry.stdout, &["sources", "prune", "--dry-run", "--json"]);
+    assert_eq!(dry_json["dry_run"].as_bool(), Some(true));
+    assert!(
+        !sb.config_path().exists(),
+        "sources prune --dry-run must not create a default config"
+    );
+
+    let normal = Sandbox::new();
+    assert!(!normal.config_path().exists());
+    normal.run_ok(&["sources", "prune", "--json"]);
+    assert!(
+        normal.config_path().exists(),
+        "normal commands must still create the default config"
+    );
+}
+
+#[test]
+fn sources_list_respects_root_overrides() {
+    let sb = Sandbox::new();
+    let configured = sb.root().join("configured-skills");
+    fs::write(
+        sb.config_path(),
+        format!(
+            "[[sources]]\nkind = \"skill\"\npath = {}\n",
+            toml_path(&configured)
+        ),
+    )
+    .unwrap();
+    let custom = sb.root().join("custom-skills");
+    fs::create_dir_all(&custom).unwrap();
+    let custom_s = custom.display().to_string();
+    let spec = format!("skill={custom_s}");
+
+    let listed = sb.json(&["--root", &spec, "sources", "list", "--json"]);
+    let items = listed.as_array().unwrap();
+    assert_eq!(items.len(), 1, "{listed}");
+    assert_eq!(items[0]["kind"], "skill");
+    assert_eq!(items[0]["path"], custom_s.as_str());
+    assert_eq!(items[0]["exists"].as_bool(), Some(true));
+    assert_eq!(
+        Path::new(items[0]["resolved"].as_str().unwrap()),
+        custom.as_path()
+    );
+
+    let fresh = Sandbox::new();
+    let fresh_custom = fresh.root().join("fresh-skills");
+    fs::create_dir_all(&fresh_custom).unwrap();
+    let fresh_s = fresh_custom.display().to_string();
+    let fresh_spec = format!("skill={fresh_s}");
+    let fresh_list = fresh.run_ok(&["--root", &fresh_spec, "sources", "list", "--json"]);
+    let fresh_items = parse_json(
+        &fresh_list.stdout,
+        &["--root", &fresh_spec, "sources", "list", "--json"],
+    );
+    assert_eq!(fresh_items.as_array().unwrap().len(), 1, "{fresh_items}");
+    assert_eq!(fresh_items[0]["path"], fresh_s.as_str());
+    assert!(
+        !fresh.config_path().exists(),
+        "root override list must not create a default config"
+    );
+}
+
+#[test]
+fn new_and_bundled_help_mark_dest_mutually_exclusive() {
+    let sb = Sandbox::new();
+    for subcommand in ["new", "bundled"] {
+        let output = sb.run_ok(&[subcommand, "--help"]);
+        let help = stdout(&output);
+        assert!(
+            !help.contains("overrides --integration"),
+            "{subcommand} help still says overrides:\n{help}"
+        );
+        assert!(
+            help.contains("mutually exclusive with --integration"),
+            "{subcommand} help missing exclusive wording:\n{help}"
+        );
+    }
+}
+
+#[test]
+fn asset_terminal_controls_are_stripped_from_cli_outputs() {
+    let sb = Sandbox::new();
+    let root = sb.root().join("skills");
+    let skill_dir = root.join("evil");
+    fs::create_dir_all(&skill_dir).unwrap();
+    fs::write(
+        skill_dir.join("SKILL.md"),
+        "---\nname: evil\u{1b}[31mred\u{7}\ndescription: desc\u{1b}[32mtext\u{9b}\ntags: [safe, bad\u{1b}[0m]\n---\n\n# Evil\n\nA sufficiently detailed body for terminal sanitization testing.\n",
+    )
+    .unwrap();
+    fs::write(
+        sb.config_path(),
+        format!(
+            "[[sources]]\nkind = \"skill\"\npath = {}\n",
+            toml_path(&root)
+        ),
+    )
+    .unwrap();
+
+    let json = sb.json(&["list", "--json"]);
+    let item = &json.as_array().unwrap()[0];
+    assert_eq!(item["name"], "evil[31mred");
+    assert_eq!(item["description"], "desc[32mtext");
+    assert_eq!(item["tags"][1], "bad[0m");
+
+    let human = stdout(&sb.run_ok(&["list"]));
+    assert!(
+        !human.contains('\u{1b}') && !human.contains('\u{7}') && !human.contains('\u{9b}'),
+        "{human:?}"
+    );
+    assert!(human.contains("evil[31mred"), "{human:?}");
+
+    let suggestions = sb.json(&["suggest", "evil", "--json"]);
+    let suggestion = &suggestions.as_array().unwrap()[0];
+    assert_eq!(suggestion["name"], "evil[31mred");
+    assert_eq!(suggestion["description"], "desc[32mtext");
 }

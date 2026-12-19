@@ -484,16 +484,23 @@ fn split_globs(value: &str) -> Vec<String> {
         .collect()
 }
 
-fn canonical_task(input: &str) -> String {
-    let normalized = input.trim().to_lowercase();
-    if normalized.is_empty() {
-        return normalized;
-    }
-    let stemmed = stem(&normalized);
-    if let Some(group) = synonym_group_for(&stemmed) {
-        return SYNONYM_GROUPS[group][0].to_string();
-    }
-    normalized
+/// Lowercase and trim a declared task phrase while preserving its wording so
+/// it can be reported verbatim in match reasons.
+fn normalize_task(input: &str) -> String {
+    input
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+fn split_task_phrases(value: &str) -> Vec<String> {
+    value
+        .split(',')
+        .map(|part| part.trim().trim_matches(['"', '\'', '`']).trim())
+        .filter(|part| !part.is_empty())
+        .map(str::to_string)
+        .collect()
 }
 
 #[derive(Default)]
@@ -518,8 +525,11 @@ fn extract_facets(asset: &Asset) -> AssetFacets {
         }
     }
     if let Some(value) = field_value(asset, &["tasks", "task"]) {
-        for term in split_list(value) {
-            facets.tasks.insert(canonical_task(term));
+        for term in split_task_phrases(value) {
+            let normalized = normalize_task(&term);
+            if !normalized.is_empty() {
+                facets.tasks.insert(normalized);
+            }
         }
     }
     if let Some(value) = field_value(asset, &["applies_to", "globs"]) {
@@ -531,6 +541,7 @@ fn extract_facets(asset: &Asset) -> AssetFacets {
         tokens.extend(raw_tokens(tag));
     }
     tokens.extend(raw_tokens(&asset.name));
+    tokens.extend(raw_tokens(&asset.description));
 
     if facets.languages.is_empty() {
         for token in &tokens {
@@ -561,11 +572,16 @@ fn extract_facets(asset: &Asset) -> AssetFacets {
 }
 
 fn task_matches_prompt(task: &str, prompt_tokens: &[NormToken]) -> bool {
-    let stemmed = stem(task);
-    let group = synonym_group_for(&stemmed);
-    prompt_tokens
-        .iter()
-        .any(|token| token.stem == stemmed || (group.is_some() && token.group == group))
+    let task_tokens = normalized_tokens(task);
+    if task_tokens.is_empty() {
+        return false;
+    }
+    task_tokens.iter().all(|task_token| {
+        prompt_tokens.iter().any(|prompt_token| {
+            prompt_token.stem == task_token.stem
+                || (task_token.group.is_some() && prompt_token.group == task_token.group)
+        })
+    })
 }
 
 struct ContextMatch {
@@ -1300,5 +1316,121 @@ mod tests {
         let empty = rank_with_context(&assets, "pdf", None, &SuggestContext::default(), 10);
         assert_eq!(legacy, empty);
         assert_eq!(legacy[0].confidence, Confidence::High);
+    }
+
+    #[test]
+    fn context_infers_facets_from_description_for_legacy_skills() {
+        let assets = vec![
+            asset_with_fields(
+                "legacy-quality",
+                Kind::Skill,
+                &[],
+                "Review Rust code for security issues.",
+                &[],
+            ),
+            asset_with_fields(
+                "legacy-python",
+                Kind::Skill,
+                &[],
+                "Review Python code for security issues.",
+                &[],
+            ),
+        ];
+        let context = rust_context(Some("security"), None);
+        let ranked = rank_with_context(&assets, "review code", None, &context, 10);
+        assert_eq!(ranked.len(), 1);
+        assert_eq!(assets[ranked[0].index].name, "legacy-quality");
+        assert_eq!(ranked[0].confidence, Confidence::High);
+        assert!(ranked[0].matched.contains(&"language:rust".to_string()));
+        assert!(
+            ranked[0]
+                .matched
+                .contains(&"principle:security".to_string())
+        );
+        assert!(ranked[0].matched.contains(&"task:review".to_string()));
+        assert!(
+            !ranked
+                .iter()
+                .any(|s| assets[s.index].name == "legacy-python"),
+            "description-only wrong-language skill must be excluded"
+        );
+    }
+
+    #[test]
+    fn context_matches_hyphenated_task_phrases() {
+        let assets = vec![asset_with_fields(
+            "incident-runbook",
+            Kind::Skill,
+            &[],
+            "Handle outages.",
+            &[("languages", "rust"), ("tasks", "incident-response")],
+        )];
+        let context = rust_context(None, None);
+        let ranked = rank_with_context(&assets, "handle an incident response", None, &context, 10);
+        assert_eq!(ranked.len(), 1);
+        assert!(
+            ranked[0]
+                .matched
+                .contains(&"task:incident-response".to_string())
+        );
+
+        let partial = rank_with_context(&assets, "handle an incident", None, &context, 10);
+        assert!(
+            partial
+                .iter()
+                .all(|s| !s.matched.contains(&"task:incident-response".to_string())),
+            "partial phrase must not satisfy the declared task: {partial:?}"
+        );
+    }
+
+    #[test]
+    fn context_matches_spaced_task_phrases_and_preserves_reason() {
+        let assets = vec![asset_with_fields(
+            "incident-runbook",
+            Kind::Skill,
+            &[],
+            "Handle outages.",
+            &[
+                ("languages", "rust"),
+                ("tasks", "Incident Response, triage"),
+            ],
+        )];
+        let context = rust_context(None, None);
+        let ranked = rank_with_context(&assets, "handle an incident response", None, &context, 10);
+        assert_eq!(ranked.len(), 1);
+        assert!(
+            ranked[0]
+                .matched
+                .contains(&"task:incident response".to_string())
+        );
+        assert!(!ranked[0].matched.contains(&"task:triage".to_string()));
+    }
+
+    #[test]
+    fn context_matches_skill_creator_hyphenated_tasks() {
+        let assets = vec![asset_with_fields(
+            "skill-creator",
+            Kind::Skill,
+            &[],
+            "Create and maintain skills.",
+            &[(
+                "tasks",
+                "create-skill, author-skill, edit-skill, maintain-skill",
+            )],
+        )];
+        let context = SuggestContext {
+            languages: vec!["rust".into()],
+            ..Default::default()
+        };
+        let ranked = rank_with_context(&assets, "create a skill", None, &context, 10);
+        assert_eq!(ranked.len(), 1);
+        assert!(ranked[0].matched.contains(&"task:create-skill".to_string()));
+        assert!(ranked[0].matched.contains(&"task:author-skill".to_string()));
+        assert!(!ranked[0].matched.contains(&"task:edit-skill".to_string()));
+        assert!(
+            !ranked[0]
+                .matched
+                .contains(&"task:maintain-skill".to_string())
+        );
     }
 }

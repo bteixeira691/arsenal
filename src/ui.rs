@@ -1282,6 +1282,7 @@ fn form_modal(f: &mut Frame, area: Rect, app: &App, theme: &ResolvedTheme) {
     f.render_widget(block, rect);
 
     let label = Style::new().fg(theme.muted);
+    let field_width = inner.width.saturating_sub(12) as usize;
     let mut lines: Vec<Line<'static>> = Vec::new();
 
     let mut kind_spans = vec![Span::styled(format!("{:<12}", "kind"), label)];
@@ -1304,12 +1305,14 @@ fn form_modal(f: &mut Frame, area: Rect, app: &App, theme: &ResolvedTheme) {
         &form.name,
         form.focus == FormField::Name,
         theme,
+        field_width,
     ));
     lines.push(text_field_line(
         "description",
         &form.description,
         form.focus == FormField::Description,
         theme,
+        field_width,
     ));
 
     let mut source_spans = vec![Span::styled(format!("{:<12}", "source"), label)];
@@ -1725,18 +1728,22 @@ fn text_field_line(
     input: &TextInput,
     focused: bool,
     theme: &ResolvedTheme,
+    max_width: usize,
 ) -> Line<'static> {
     let mut spans = vec![Span::styled(
         format!("{name:<12}"),
         Style::new().fg(theme.muted),
     )];
     if focused {
-        spans.extend(input_spans(input, theme));
+        spans.extend(input_spans_clipped(input, theme, max_width));
     } else {
         let value = if input.value.is_empty() {
             Span::styled("—", Style::new().fg(theme.border))
         } else {
-            Span::styled(input.value.clone(), Style::new().fg(Color::Reset))
+            Span::styled(
+                truncate_width(&input.value, max_width),
+                Style::new().fg(Color::Reset),
+            )
         };
         spans.push(value);
     }
@@ -1769,7 +1776,7 @@ fn input_spans(input: &TextInput, theme: &ResolvedTheme) -> Vec<Span<'static>> {
 }
 
 /// Render a text input within `max_width` characters, keeping the cursor
-/// visible by sliding the window. Used for long URLs.
+/// visible by sliding the window. Used for long URLs and form fields.
 fn input_spans_clipped(
     input: &TextInput,
     theme: &ResolvedTheme,
@@ -1779,15 +1786,55 @@ fn input_spans_clipped(
         return Vec::new();
     }
     let chars: Vec<char> = input.value.chars().collect();
-    if chars.len() <= max_width {
+    let cursor = input.cursor.min(chars.len());
+    let cursor_at_end = cursor >= chars.len();
+    if chars.len() + usize::from(cursor_at_end) <= max_width {
         return input_spans(input, theme);
     }
-    let cursor = input.cursor.min(chars.len());
-    let start = cursor.saturating_sub(max_width.saturating_sub(1));
-    let end = (start + max_width).min(chars.len());
+
+    // Reserve one cell for the trailing cursor when the caret sits after the
+    // last character.
+    let budget = max_width.saturating_sub(usize::from(cursor_at_end));
+    if budget == 0 {
+        return vec![Span::styled(
+            " ",
+            Style::new()
+                .fg(theme.accent)
+                .add_modifier(Modifier::REVERSED),
+        )];
+    }
+
+    let mut start = if cursor_at_end {
+        chars.len().saturating_sub(budget)
+    } else if cursor >= budget {
+        cursor.saturating_sub(budget.saturating_sub(1))
+    } else {
+        0
+    };
+    let mut end = (start + budget).min(chars.len());
+    if start > 0 || end < chars.len() {
+        let ellipses = usize::from(start > 0) + usize::from(end < chars.len());
+        let capacity = budget.saturating_sub(ellipses).max(1);
+        if cursor_at_end {
+            start = chars.len().saturating_sub(capacity);
+        } else {
+            if cursor < start {
+                start = cursor;
+            }
+            if cursor >= start + capacity {
+                start = cursor + 1 - capacity;
+            }
+        }
+        end = (start + capacity).min(chars.len());
+    }
+    let start = start.min(chars.len());
+    let end = end.max(start).min(chars.len());
+
     let mut spans = Vec::new();
-    if start > 0 {
+    let mut used = 0usize;
+    if start > 0 && used + 1 + (end - start) + usize::from(cursor_at_end) <= max_width {
         spans.push(Span::styled("…", Style::new().fg(theme.border)));
+        used += 1;
     }
     for (offset, ch) in chars[start..end].iter().enumerate() {
         let position = start + offset;
@@ -1799,16 +1846,18 @@ fn input_spans_clipped(
             Style::new().fg(Color::Reset)
         };
         spans.push(Span::styled(ch.to_string(), style));
+        used += 1;
     }
-    if cursor >= chars.len() {
+    if cursor_at_end {
         spans.push(Span::styled(
             " ",
             Style::new()
                 .fg(theme.accent)
                 .add_modifier(Modifier::REVERSED),
         ));
+        used += 1;
     }
-    if end < chars.len() {
+    if end < chars.len() && used < max_width {
         spans.push(Span::styled("…", Style::new().fg(theme.border)));
     }
     spans
@@ -2071,8 +2120,8 @@ fn help_modal(f: &mut Frame, area: Rect, app: &mut App, theme: &ResolvedTheme) {
     );
 }
 
-fn lint_modal(f: &mut Frame, area: Rect, app: &App, theme: &ResolvedTheme) {
-    let Some(view) = &app.lint_view else {
+fn lint_modal(f: &mut Frame, area: Rect, app: &mut App, theme: &ResolvedTheme) {
+    let Some(view) = app.lint_view.as_ref() else {
         return;
     };
     let width = (area.width.saturating_sub(4)).min(96);
@@ -2110,14 +2159,26 @@ fn lint_modal(f: &mut Frame, area: Rect, app: &App, theme: &ResolvedTheme) {
         "j/k scroll · esc close",
         Style::new().fg(theme.muted),
     )));
+    let max_scroll = lines
+        .len()
+        .saturating_sub(inner.height as usize)
+        .min(u16::MAX as usize) as u16;
+    app.lint_max_scroll = max_scroll;
+    let scroll = {
+        let view = app.lint_view.as_mut().expect("lint view present");
+        if view.scroll == u16::MAX || view.scroll > max_scroll {
+            view.scroll = max_scroll;
+        }
+        view.scroll
+    };
     let paragraph = Paragraph::new(Text::from(lines))
         .wrap(Wrap { trim: false })
-        .scroll((view.scroll, 0));
+        .scroll((scroll, 0));
     f.render_widget(paragraph, inner);
 }
 
-fn history_modal(f: &mut Frame, area: Rect, app: &App, theme: &ResolvedTheme) {
-    let Some(view) = &app.history_view else {
+fn history_modal(f: &mut Frame, area: Rect, app: &mut App, theme: &ResolvedTheme) {
+    let Some(view) = app.history_view.as_ref() else {
         return;
     };
     let width = (area.width.saturating_sub(4)).min(100);
@@ -2135,8 +2196,22 @@ fn history_modal(f: &mut Frame, area: Rect, app: &App, theme: &ResolvedTheme) {
     let inner = block.inner(rect);
     f.render_widget(block, rect);
 
+    let visible = (inner.height as usize).saturating_sub(2).max(1);
+    let entry_count = view.entries.len();
+    let max_top = entry_count.saturating_sub(visible);
+    let mut top = app.history_top.min(max_top);
+    if view.selected < top {
+        top = view.selected;
+    }
+    if view.selected >= top + visible {
+        top = view.selected + 1 - visible;
+    }
+    let top = top.min(max_top);
+    app.history_top = top;
+    let end = (top + visible).min(entry_count);
+
     let mut lines: Vec<Line<'static>> = Vec::new();
-    for (index, entry) in view.entries.iter().enumerate() {
+    for (index, entry) in view.entries.iter().enumerate().skip(top).take(end - top) {
         let selected = index == view.selected;
         let marker = if selected { "› " } else { "  " };
         let style = if selected {
@@ -2403,9 +2478,10 @@ mod tests {
     use ratatui::backend::TestBackend;
 
     use super::*;
-    use crate::app::{App, BundledState, Mode};
+    use crate::app::{App, BundledState, HistoryState, LintState, Mode};
     use crate::bundled::{self, BundledStatus, Destination, SKILLS};
     use crate::config::{Config, Source};
+    use crate::lint::{Diagnostic, Severity};
 
     fn test_app(root: &Path, sources: Vec<Source>) -> App {
         let cfg = Config {
@@ -2614,5 +2690,166 @@ mod tests {
         let screen = render(&mut app, 100, 30);
         assert!(screen.contains("Hidden Integration"), "{screen}");
         assert!(screen.contains("missing-integration-root"), "{screen}");
+    }
+
+    fn version(version: u32) -> crate::history::Snapshot {
+        crate::history::Snapshot {
+            version,
+            at: 0,
+            summary: format!("version {version}"),
+            hash: String::new(),
+            files: Vec::new(),
+            dirs: Vec::new(),
+            root_mode: None,
+        }
+    }
+
+    #[test]
+    fn history_modal_scrolls_long_version_list_and_keeps_prompt_visible() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = test_app(dir.path(), Vec::new());
+        app.history_view = Some(HistoryState {
+            label: "skill demo".into(),
+            path: dir.path().join("demo/SKILL.md"),
+            bundle: true,
+            entries: (1..=50).map(version).collect(),
+            selected: 0,
+            confirm_restore: false,
+        });
+        app.mode = Mode::History;
+
+        let screen = render(&mut app, 100, 18);
+        assert!(screen.contains("› v1 "), "{screen}");
+        assert!(
+            screen.contains("j/k select · r restore · esc close"),
+            "{screen}"
+        );
+
+        for _ in 0..45 {
+            app.on_key(key(KeyCode::Char('j')));
+        }
+        assert_eq!(app.history_view.as_ref().unwrap().selected, 45);
+        let screen = render(&mut app, 100, 18);
+        assert!(
+            screen
+                .lines()
+                .any(|line| line.contains('›') && line.contains("v46")),
+            "{screen}"
+        );
+        assert!(
+            screen.contains("j/k select · r restore · esc close"),
+            "{screen}"
+        );
+        assert!(app.history_top > 0);
+        assert!(!screen.contains("› v1 "), "{screen}");
+
+        app.on_key(key(KeyCode::Char('j')));
+        assert_eq!(app.history_view.as_ref().unwrap().selected, 46);
+        let screen = render(&mut app, 100, 18);
+        assert!(
+            screen
+                .lines()
+                .any(|line| line.contains('›') && line.contains("v47")),
+            "{screen}"
+        );
+        assert!(
+            screen.contains("j/k select · r restore · esc close"),
+            "{screen}"
+        );
+
+        for _ in 0..50 {
+            app.on_key(key(KeyCode::Char('k')));
+        }
+        let screen = render(&mut app, 100, 18);
+        assert!(screen.contains("› v1 "), "{screen}");
+        assert_eq!(app.history_top, 0);
+        assert!(
+            screen.contains("j/k select · r restore · esc close"),
+            "{screen}"
+        );
+    }
+
+    #[test]
+    fn lint_modal_clamps_bottom_scroll_and_recovers_with_k() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = test_app(dir.path(), Vec::new());
+        let diagnostics = (0..30)
+            .map(|index| Diagnostic {
+                severity: Severity::Warning,
+                field: "body".into(),
+                message: format!("finding {index}"),
+            })
+            .collect();
+        app.lint_view = Some(LintState {
+            label: "skill demo".into(),
+            diagnostics,
+            scroll: 0,
+        });
+        app.mode = Mode::Lint;
+
+        let screen = render(&mut app, 90, 16);
+        assert!(screen.contains("finding 0"), "{screen}");
+
+        app.on_key(key(KeyCode::Char('G')));
+        assert_eq!(app.lint_view.as_ref().unwrap().scroll, u16::MAX);
+        let screen = render(&mut app, 90, 16);
+        let max_scroll = app.lint_max_scroll;
+        assert!(max_scroll > 0);
+        assert_eq!(app.lint_view.as_ref().unwrap().scroll, max_scroll);
+        assert!(screen.contains("finding 29"), "{screen}");
+        assert!(screen.contains("j/k scroll · esc close"), "{screen}");
+        assert!(!screen.contains("finding 0"), "{screen}");
+
+        app.on_key(key(KeyCode::Char('k')));
+        assert_eq!(app.lint_view.as_ref().unwrap().scroll, max_scroll - 1);
+        let screen = render(&mut app, 90, 16);
+        assert!(screen.contains("j/k scroll · esc close"), "{screen}");
+
+        app.on_key(key(KeyCode::Char('j')));
+        assert_eq!(app.lint_view.as_ref().unwrap().scroll, max_scroll);
+        app.on_key(key(KeyCode::Char('G')));
+        let _ = render(&mut app, 90, 16);
+        app.on_key(key(KeyCode::Char('j')));
+        assert_eq!(app.lint_view.as_ref().unwrap().scroll, max_scroll);
+
+        app.on_key(key(KeyCode::Char('g')));
+        assert_eq!(app.lint_view.as_ref().unwrap().scroll, 0);
+        let screen = render(&mut app, 90, 16);
+        assert!(screen.contains("finding 0"), "{screen}");
+    }
+
+    #[test]
+    fn form_fields_clip_long_text_and_keep_cursor_visible() {
+        let dir = tempfile::tempdir().unwrap();
+        let skills = dir.path().join("skills");
+        fs::create_dir_all(&skills).unwrap();
+        let mut app = test_app(dir.path(), vec![skill_source(&skills)]);
+        app.on_key(key(KeyCode::Char('a')));
+        assert_eq!(app.mode, Mode::Form);
+
+        let long_name = format!("skill-{}{}", "n".repeat(120), "NAMEEND");
+        for ch in long_name.chars() {
+            app.on_key(key(KeyCode::Char(ch)));
+        }
+        let screen = render(&mut app, 80, 24);
+        let name_line = screen
+            .lines()
+            .find(|line| line.contains("name"))
+            .unwrap_or_else(|| panic!("missing name field in:\n{screen}"));
+        assert!(name_line.contains("NAMEEND"), "{screen}");
+        assert!(name_line.contains('…'), "{screen}");
+
+        app.on_key(key(KeyCode::Tab));
+        let long_description = format!("desc-{}{}", "d".repeat(120), "DESCEND");
+        for ch in long_description.chars() {
+            app.on_key(key(KeyCode::Char(ch)));
+        }
+        let screen = render(&mut app, 80, 24);
+        let description_line = screen
+            .lines()
+            .find(|line| line.contains("description"))
+            .unwrap_or_else(|| panic!("missing description field in:\n{screen}"));
+        assert!(description_line.contains("DESCEND"), "{screen}");
+        assert!(description_line.contains('…'), "{screen}");
     }
 }

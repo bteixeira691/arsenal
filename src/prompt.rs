@@ -80,11 +80,12 @@ fn skill_files(asset: &Asset) -> Vec<PromptFile> {
         .filter_entry(|entry| {
             let name = entry.file_name().to_string_lossy();
             let hidden = entry.depth() > 0 && name.starts_with('.');
-            !hidden
-                && !matches!(
+            let skipped = entry.depth() > 0
+                && matches!(
                     name.as_ref(),
                     "node_modules" | "target" | "vendor" | "dist" | "build" | ".git"
-                )
+                );
+            !hidden && !skipped
         })
     {
         let Ok(entry) = entry else {
@@ -175,6 +176,9 @@ pub fn build(asset: &Asset, args: &BTreeMap<String, String>, cfg: &AiCfg) -> Res
         ..PromptStats::default()
     };
     if files.is_empty() {
+        if resolved.len() > MAX_PROMPT_BYTES {
+            bail!("skill prompt exceeds the {MAX_PROMPT_BYTES}-byte limit");
+        }
         return Ok(Prompt {
             system: resolved,
             stats,
@@ -247,6 +251,25 @@ mod tests {
         let prompt = build(&asset, &BTreeMap::new(), &AiCfg::default()).unwrap();
         assert!(!prompt.system.contains("CUSTOMER_TOKEN"));
         assert!(!prompt.system.contains("sibling"));
+    }
+
+    #[test]
+    fn prompt_size_limit_applies_without_bundled_files() {
+        let asset = Asset {
+            path: std::path::PathBuf::from("flat.md"),
+            kind: Kind::Skill,
+            source: "test".into(),
+            name: "flat".into(),
+            description: "Large body".into(),
+            tags: Vec::new(),
+            fields: BTreeMap::new(),
+            body: "x".repeat(MAX_PROMPT_BYTES + 1),
+            modified: None,
+            size: None,
+            fingerprint: 0,
+        };
+        let error = build(&asset, &BTreeMap::new(), &AiCfg::default()).unwrap_err();
+        assert!(error.to_string().contains("exceeds"), "{error}");
     }
 
     #[test]

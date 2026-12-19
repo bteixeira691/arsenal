@@ -494,14 +494,102 @@ fn golden_no_context_preserves_legacy_ranking() {
     let (sb, _) = setup_base_catalog();
     let args = ["suggest", "review", "my", "code", "--json"];
     let first = sb.suggest(&args);
-    assert!(!first.is_empty(), "no-context suggest must return results");
-    assert!(
-        first.iter().any(|item| item["name"] == "code-review"),
-        "generic code-review should remain in no-context results: {first:?}"
-    );
+    assert_eq!(first.len(), 4, "unexpected no-context results: {first:?}");
+    let expected = [
+        ("code-review", 255, "high"),
+        ("python-review", 130, "high"),
+        ("rust-performance-review", 130, "high"),
+        ("rust-security-review", 130, "high"),
+    ];
+    for (idx, (name, score, confidence)) in expected.iter().enumerate() {
+        let entry = &first[idx];
+        assert_eq!(entry["name"], *name, "no-context rank {idx}: {first:?}");
+        assert_eq!(
+            entry["score"], *score,
+            "no-context score for {name}: {entry}"
+        );
+        assert_eq!(
+            entry["confidence"], *confidence,
+            "no-context confidence for {name}: {entry}"
+        );
+    }
     let second = sb.suggest(&args);
     assert_eq!(
         first, second,
         "no-context ranking must be deterministic across runs"
     );
+}
+
+#[test]
+fn golden_hyphenated_task_metadata_matches_prompt_phrase() {
+    let sb = Sandbox::new();
+    let skills_root = configure_skill_source(&sb);
+    write_skill(
+        &skills_root,
+        "incident-runbook",
+        "Handle production incidents and outages.",
+        &["incident", "runbook"],
+        "languages: [rust]\ntasks: incident-response\n",
+    );
+    let items = sb.suggest(&[
+        "suggest",
+        "handle",
+        "incident",
+        "response",
+        "--language",
+        "rust",
+        "--json",
+    ]);
+    let runbook = item(&items, "incident-runbook", "hyphenated task metadata");
+    assert_reason(runbook, "task:incident-response");
+    assert_eq!(runbook["confidence"], "high");
+}
+
+#[test]
+fn golden_skill_creator_task_metadata_matches_prompt() {
+    let sb = Sandbox::new();
+    let skills_root = configure_skill_source(&sb);
+    write_skill(
+        &skills_root,
+        "skill-creator",
+        "Create and maintain skills for agents.",
+        &["meta", "skills"],
+        "tasks: create-skill, author-skill, edit-skill, maintain-skill\n",
+    );
+    let items = sb.suggest(&[
+        "suggest",
+        "create",
+        "a",
+        "skill",
+        "--language",
+        "rust",
+        "--json",
+    ]);
+    let creator = item(&items, "skill-creator", "skill-creator metadata");
+    assert_reason(creator, "task:create-skill");
+    assert_reason(creator, "task:author-skill");
+    assert!(
+        !matched(creator).contains(&"task:edit-skill"),
+        "unrelated task phrase must not match: {creator}"
+    );
+}
+
+#[test]
+fn golden_absolute_and_dot_paths_match_workspace_relative_globs() {
+    let (sb, skills_root) = setup_base_catalog();
+    write_skill(
+        &skills_root,
+        "workspace-src-review",
+        "Review Rust source files.",
+        &["review"],
+        "languages: [rust]\ntasks: [review]\napplies_to: [\"src/**/*.rs\"]\n",
+    );
+    let absolute = sb.workspace().join("src/lib.rs");
+    let absolute = absolute.to_string_lossy().into_owned();
+    for path in [absolute.as_str(), "./src/lib.rs"] {
+        let items = sb.suggest(&["suggest", "review", "my", "code", "--path", path, "--json"]);
+        let review = item(&items, "workspace-src-review", path);
+        assert_reason(review, "glob:src/**/*.rs");
+        assert_eq!(review["confidence"], "high", "path {path}: {review}");
+    }
 }

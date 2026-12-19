@@ -759,7 +759,7 @@ pub fn remove_source(config_path: &Path, path: &str, kind: Option<Kind>) -> Resu
     let before = sources.len();
     sources.retain(|source| {
         let kind_matches = kind.is_none_or(|kind| source.kind == kind);
-        let path_matches = source.path == path || source.resolved() == expand_path(path);
+        let path_matches = same_path(&source.path, path);
         !(kind_matches && path_matches)
     });
     let removed = before - sources.len();
@@ -916,15 +916,52 @@ fn plan_prune_file(path: &Path, main: bool) -> Result<Option<PrunePlan>, String>
 }
 
 fn same_source(left: &Source, right: &Source) -> bool {
-    if left.kind != right.kind {
-        return false;
-    }
-    if left.path == right.path {
+    left.kind == right.kind && same_path(&left.path, &right.path)
+}
+
+fn same_path(left: &str, right: &str) -> bool {
+    if left.trim() == right.trim() {
         return true;
     }
-    let left_path = fs::canonicalize(left.resolved()).unwrap_or_else(|_| left.resolved());
-    let right_path = fs::canonicalize(right.resolved()).unwrap_or_else(|_| right.resolved());
-    left_path == right_path
+    comparable_path(left) == comparable_path(right)
+}
+
+fn comparable_path(input: &str) -> PathBuf {
+    let expanded = expand_path(input);
+    if let Ok(canonical) = fs::canonicalize(&expanded) {
+        return canonical;
+    }
+    let absolute = if expanded.is_absolute() {
+        expanded
+    } else {
+        env::current_dir()
+            .map(|cwd| cwd.join(&expanded))
+            .unwrap_or(expanded)
+    };
+    normalize_path(&absolute)
+}
+
+fn normalize_path(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                let can_pop = out
+                    .components()
+                    .next_back()
+                    .is_some_and(|last| matches!(last, Component::Normal(_)));
+                if can_pop {
+                    out.pop();
+                } else if !out.has_root() {
+                    out.push("..");
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
 }
 
 fn write_overlay(config_path: &Path, sources: &[Source]) -> Result<(), String> {
@@ -1220,6 +1257,67 @@ mod tests {
                 .iter()
                 .any(|candidate| candidate.resolved() == extra)
         );
+    }
+
+    #[test]
+    fn remove_source_matches_equivalent_path_spellings() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join("config.toml");
+        fs::write(&config_path, "[behavior]\nscan_depth = 2\n").unwrap();
+        let extra = dir.path().join("extra");
+        fs::create_dir_all(&extra).unwrap();
+        let relative = relative_to_cwd(&extra);
+
+        let relative_source = Source::new(Kind::Skill, format!("./{}", relative.to_string_lossy()));
+        assert!(add_source(&config_path, &relative_source).unwrap());
+        assert!(
+            !add_source(
+                &config_path,
+                &Source::new(Kind::Skill, extra.to_string_lossy())
+            )
+            .unwrap()
+        );
+        assert_eq!(
+            remove_source(&config_path, &extra.to_string_lossy(), Some(Kind::Skill)).unwrap(),
+            1
+        );
+        assert!(
+            load_overlay(&config_path).unwrap().is_empty(),
+            "overlay should be empty after remove"
+        );
+
+        let dotted = format!("{}/./extra", dir.path().display());
+        assert!(
+            add_source(
+                &config_path,
+                &Source::new(Kind::Skill, extra.to_string_lossy())
+            )
+            .unwrap()
+        );
+        assert_eq!(
+            remove_source(&config_path, &dotted, Some(Kind::Skill)).unwrap(),
+            1
+        );
+        assert!(load_overlay(&config_path).unwrap().is_empty());
+    }
+
+    fn relative_to_cwd(path: &Path) -> PathBuf {
+        let cwd = env::current_dir().unwrap();
+        let cwd_components: Vec<_> = cwd.components().collect();
+        let path_components: Vec<_> = path.components().collect();
+        let common = cwd_components
+            .iter()
+            .zip(&path_components)
+            .take_while(|(left, right)| left == right)
+            .count();
+        let mut relative = PathBuf::new();
+        for _ in common..cwd_components.len() {
+            relative.push("..");
+        }
+        for component in &path_components[common..] {
+            relative.push(component.as_os_str());
+        }
+        relative
     }
 
     #[test]

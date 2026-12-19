@@ -1,7 +1,7 @@
 //! Workspace context detection for context-aware skill routing.
 
 use std::collections::BTreeSet;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
 use regex::Regex;
@@ -220,20 +220,61 @@ fn git_toplevel(cwd: &Path) -> Option<PathBuf> {
     Some(PathBuf::from(line))
 }
 
-fn map_discovered_path(root: &Path, cwd: &Path, relative: &str) -> PathBuf {
-    let absolute = root.join(relative);
-    let canonical_cwd = std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
-    let canonical_abs = std::fs::canonicalize(&absolute).unwrap_or_else(|_| absolute.clone());
-    if let Ok(stripped) = absolute.strip_prefix(cwd) {
+fn lexical_normalize(path: &Path) -> PathBuf {
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::Prefix(prefix) => normalized.push(prefix.as_os_str()),
+            Component::RootDir => normalized.push(component.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if normalized.file_name().is_some() {
+                    normalized.pop();
+                } else if !normalized.has_root() {
+                    normalized.push("..");
+                }
+            }
+            Component::Normal(part) => normalized.push(part),
+        }
+    }
+    normalized
+}
+
+/// Normalize a path against `cwd`: paths under the workspace become relative
+/// (without `.` components), while paths outside it stay absolute.
+fn normalize_context_path(cwd: &Path, path: &Path) -> PathBuf {
+    let base = if cwd.is_absolute() {
+        lexical_normalize(cwd)
+    } else {
+        lexical_normalize(
+            &std::env::current_dir()
+                .unwrap_or_else(|_| PathBuf::from("."))
+                .join(cwd),
+        )
+    };
+    let absolute = if path.is_absolute() {
+        lexical_normalize(path)
+    } else {
+        lexical_normalize(&base.join(path))
+    };
+    if let Ok(stripped) = absolute.strip_prefix(&base) {
         return stripped.to_path_buf();
     }
-    if let Ok(stripped) = absolute.strip_prefix(&canonical_cwd) {
-        return stripped.to_path_buf();
-    }
-    if let Ok(stripped) = canonical_abs.strip_prefix(&canonical_cwd) {
-        return stripped.to_path_buf();
+    if let Ok(canonical_cwd) = std::fs::canonicalize(&base) {
+        if let Ok(stripped) = absolute.strip_prefix(&canonical_cwd) {
+            return stripped.to_path_buf();
+        }
+        if let Ok(canonical_abs) = std::fs::canonicalize(&absolute)
+            && let Ok(stripped) = canonical_abs.strip_prefix(&canonical_cwd)
+        {
+            return stripped.to_path_buf();
+        }
     }
     absolute
+}
+
+fn map_discovered_path(root: &Path, cwd: &Path, relative: &str) -> PathBuf {
+    normalize_context_path(cwd, &root.join(relative))
 }
 
 fn git_changed_paths(root: &Path, cwd: &Path) -> Vec<PathBuf> {
@@ -389,6 +430,7 @@ pub fn resolve(cwd: &Path, request: &ContextRequest) -> SuggestContext {
 
     let mut paths: Vec<PathBuf> = Vec::new();
     let push_path = |paths: &mut Vec<PathBuf>, path: PathBuf| {
+        let path = normalize_context_path(cwd, &path);
         if !paths.iter().any(|existing| existing == &path) {
             paths.push(path);
         }
@@ -781,6 +823,8 @@ mod tests {
         );
         assert!(context.languages.contains(&"rust".to_string()));
         assert!(context.paths.contains(&PathBuf::from("src/lib.rs")));
+        assert!(context.paths.contains(&PathBuf::from("Cargo.toml")));
+        assert!(context.paths.iter().all(|path| !path.is_absolute()));
     }
 
     #[test]
@@ -802,5 +846,49 @@ mod tests {
         assert!(context.languages.contains(&"rust".to_string()));
         assert!(context.paths.contains(&PathBuf::from("src/lib.rs")));
         assert!(!context.paths.contains(&PathBuf::from("target/ignored.rs")));
+    }
+
+    #[test]
+    fn explicit_absolute_and_dot_paths_normalize_inside_cwd() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        fs::create_dir_all(&src).unwrap();
+        let absolute = src.join("lib.rs");
+        fs::write(&absolute, "pub fn x() {}\n").unwrap();
+        let outside = dir
+            .path()
+            .parent()
+            .unwrap()
+            .join("arsenal-outside-workspace")
+            .join("main.rs");
+
+        let request = ContextRequest {
+            paths: vec![
+                absolute,
+                PathBuf::from("./src/lib.rs"),
+                PathBuf::from("src/lib.rs"),
+                outside.clone(),
+            ],
+            ..ContextRequest::default()
+        };
+        let context = resolve(dir.path(), &request);
+        assert_eq!(context.paths, vec![PathBuf::from("src/lib.rs"), outside]);
+    }
+
+    #[test]
+    fn explicit_manifest_path_normalizes_for_glob_matching() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("Cargo.toml"), "[package]\nname = \"x\"\n").unwrap();
+        let request = ContextRequest {
+            paths: vec![dir.path().join("Cargo.toml"), PathBuf::from("./Cargo.toml")],
+            ..ContextRequest::default()
+        };
+        let context = resolve(dir.path(), &request);
+        assert_eq!(context.paths, vec![PathBuf::from("Cargo.toml")]);
+        assert_eq!(context.languages, vec!["rust"]);
+        assert!(glob_matches(
+            "Cargo.toml",
+            &context.paths[0].to_string_lossy()
+        ));
     }
 }

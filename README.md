@@ -4,9 +4,15 @@ A terminal UI for the Markdown assets used by coding agents: **skills**,
 **agents**, **commands**, and **rules**. Browse, search, preview, create, edit,
 delete, and install them from one place.
 
-Arsenal is local-first. Assets stay as plain Markdown on disk; apart from an
-explicit `arsenal install`/`arsenal remove`, it never changes files outside the
-source roots you configure.
+Arsenal is local-first. Assets stay as plain Markdown on disk. In the TUI and
+ordinary commands, Arsenal only writes assets inside the source roots you
+configure (replaced or deleted assets move to the trash when enabled). Commands
+given explicit paths — `--dest`, `--integration`, `export --to`, `import`,
+`sync`, and `bundled`, including `--force` replacements — write to those
+destinations. Arsenal also keeps its own state under
+`${XDG_CONFIG_HOME:-~/.config}/arsenal` (configuration) and
+`${XDG_DATA_HOME:-~/.local/share}/arsenal` (history, trash, test runs, and
+exports).
 
 ![Arsenal TUI](images/layout.jpg)
 
@@ -208,9 +214,12 @@ enabledProviders:
   - claude
 ```
 
-Project-local `.claude` sources do not require this opt-in. Installs performed
-without an explicit choice default to OMP's native root in the CLI; the TUI
-requires a destination when several sources exist.
+Project-local `.claude` sources do not require this opt-in. In the CLI,
+`install`, `import`, and `new` without `--dest` or `--integration` prefer the
+configured OMP native root for that kind when present, and otherwise use the
+first configured source of that kind; they fail with an error when no source of
+that kind is configured. The TUI requires a destination when several sources
+exist.
 
 ## Asset conventions
 

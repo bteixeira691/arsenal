@@ -92,12 +92,32 @@ impl Frontmatter {
         raw.map(|value| {
             value
                 .split(',')
-                .map(|tag| tag.trim().trim_start_matches('#').trim().to_string())
+                .map(|tag| sanitize_terminal(tag.trim().trim_start_matches('#').trim()))
                 .filter(|tag| !tag.is_empty())
                 .collect()
         })
         .unwrap_or_default()
     }
+}
+
+/// True for terminal control characters: C0, DEL, and C1.
+fn is_terminal_control(ch: char) -> bool {
+    let code = ch as u32;
+    code <= 0x1f || code == 0x7f || (0x80..=0x9f).contains(&code)
+}
+
+/// Remove terminal control characters (ESC/C0/C1/DEL) from a single-line value.
+pub fn sanitize_terminal(text: &str) -> String {
+    text.chars()
+        .filter(|ch| !is_terminal_control(*ch))
+        .collect()
+}
+
+/// Remove terminal control characters while preserving newlines and tabs.
+pub fn sanitize_terminal_multiline(text: &str) -> String {
+    text.chars()
+        .filter(|ch| matches!(ch, '\n' | '\t') || !is_terminal_control(*ch))
+        .collect()
 }
 
 /// Split YAML frontmatter from a Markdown document. Invalid YAML falls back to a
@@ -109,7 +129,7 @@ pub fn split_frontmatter(raw: &str) -> Frontmatter {
     if lines.next().map(str::trim) != Some("---") {
         return Frontmatter {
             fields: BTreeMap::new(),
-            body: normalized,
+            body: sanitize_terminal_multiline(&normalized),
         };
     }
 
@@ -121,14 +141,20 @@ pub fn split_frontmatter(raw: &str) -> Frontmatter {
         // Unterminated frontmatter: treat the document as plain body.
         return Frontmatter {
             fields: BTreeMap::new(),
-            body: normalized,
+            body: sanitize_terminal_multiline(&normalized),
         };
     };
 
     let yaml = rest[..end].join("\n");
     let body = rest[end + 1..].join("\n");
-    let fields = parse_yaml_fields(&yaml).unwrap_or_else(|| parse_lenient_fields(&yaml));
-    Frontmatter { fields, body }
+    let mut fields = parse_yaml_fields(&yaml).unwrap_or_else(|| parse_lenient_fields(&yaml));
+    for value in fields.values_mut() {
+        *value = sanitize_terminal(value);
+    }
+    Frontmatter {
+        fields,
+        body: sanitize_terminal_multiline(&body),
+    }
 }
 
 fn parse_yaml_fields(text: &str) -> Option<BTreeMap<String, String>> {
@@ -179,7 +205,7 @@ fn parse_lenient_fields(text: &str) -> BTreeMap<String, String> {
                 if !entry.is_empty() {
                     entry.push_str(", ");
                 }
-                entry.push_str(item.trim());
+                entry.push_str(item.trim().trim_matches(['"', '\'']));
             }
             continue;
         }
@@ -201,6 +227,13 @@ fn parse_lenient_fields(text: &str) -> BTreeMap<String, String> {
             let value = value.trim();
             let value = if matches!(value, ">" | "|" | ">-" | "|-" | ">+" | "|+") {
                 String::new()
+            } else if value.len() >= 2 && value.starts_with('[') && value.ends_with(']') {
+                value[1..value.len() - 1]
+                    .split(',')
+                    .map(|item| item.trim().trim_matches(['"', '\'']).trim())
+                    .filter(|item| !item.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(", ")
             } else {
                 value.trim_matches(['"', '\'']).to_string()
             };
@@ -244,29 +277,30 @@ impl Asset {
         let text = String::from_utf8_lossy(&bytes).into_owned();
         let frontmatter = split_frontmatter(&text);
 
-        let fallback_name = if kind == Kind::Skill {
+        let is_skill_entry = path.file_name().is_some_and(|name| name == "SKILL.md");
+        let fallback_name = if kind == Kind::Skill && is_skill_entry {
             path.parent()
                 .and_then(Path::file_name)
                 .or_else(|| path.file_stem())
         } else {
             path.file_stem()
         }
-        .map(|stem| stem.to_string_lossy().into_owned())
+        .map(|stem| sanitize_terminal(&stem.to_string_lossy()))
         .unwrap_or_else(|| "untitled".into());
 
         let name = frontmatter
             .fields
             .get("name")
-            .map(|name| collapse_ws(name))
+            .map(|name| sanitize_terminal(&collapse_ws(name)))
             .filter(|name| !name.is_empty())
             .unwrap_or(fallback_name);
 
         let description = frontmatter
             .fields
             .get("description")
-            .map(|description| collapse_ws(description))
+            .map(|description| sanitize_terminal(&collapse_ws(description)))
             .filter(|description| !description.is_empty())
-            .unwrap_or_else(|| summarize_body(&frontmatter.body));
+            .unwrap_or_else(|| sanitize_terminal(&summarize_body(&frontmatter.body)));
 
         let modified = metadata.modified().ok();
         let size = Some(metadata.len());
@@ -281,7 +315,7 @@ impl Asset {
             description: truncate_chars(&description, 320),
             tags,
             fields: frontmatter.fields,
-            body: frontmatter.body,
+            body: sanitize_terminal_multiline(&frontmatter.body),
             modified,
             size,
             fingerprint,
@@ -471,7 +505,8 @@ fn is_relevant_entry(entry: &DirEntry) -> bool {
     if entry.depth() > 0 && name.starts_with('.') {
         return false;
     }
-    if entry.file_type().is_dir()
+    if entry.depth() > 0
+        && entry.file_type().is_dir()
         && matches!(
             name.as_ref(),
             "node_modules" | "target" | "vendor" | "dist" | "build" | ".git"
@@ -540,6 +575,9 @@ pub fn validate_name(name: &str) -> Result<(), String> {
     if slug.is_empty() {
         return Err("name must contain at least one letter or digit".into());
     }
+    if slug.starts_with('.') {
+        return Err("name cannot start with a dot".into());
+    }
     Ok(())
 }
 
@@ -580,32 +618,107 @@ pub fn create_asset(
     validate_name(name).map_err(CreateError::InvalidName)?;
     let slug = slugify(name);
     let path = asset_path(source, kind, name);
-    if path.exists() {
-        return Err(CreateError::Exists(path));
+    match fs::symlink_metadata(&path) {
+        Ok(_) => return Err(CreateError::Exists(path)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(CreateError::Io(format!("{}: {error}", path.display()))),
     }
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|e| CreateError::Io(format!("{}: {e}", parent.display())))?;
-    }
+    let base = source.resolved();
+    let parent = path
+        .parent()
+        .ok_or_else(|| CreateError::Io(format!("{} has no parent", path.display())))?;
+    ensure_safe_directory(&base, parent)?;
     let content = template(kind, &slug, description);
-    fs::write(&path, content).map_err(|e| CreateError::Io(format!("{}: {e}", path.display())))?;
+    write_new_file(&path, content.as_bytes()).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::AlreadyExists {
+            CreateError::Exists(path.clone())
+        } else {
+            CreateError::Io(format!("{}: {e}", path.display()))
+        }
+    })?;
     Ok(path)
 }
 
+/// Create `parent` below `base`, refusing to follow symbolic links in any
+/// component between the configured source root and the destination file.
+fn ensure_safe_directory(base: &Path, parent: &Path) -> Result<(), CreateError> {
+    fs::create_dir_all(base).map_err(|e| CreateError::Io(format!("{}: {e}", base.display())))?;
+    let relative = parent.strip_prefix(base).map_err(|_| {
+        CreateError::Io(format!(
+            "{} is not inside source {}",
+            parent.display(),
+            base.display()
+        ))
+    })?;
+    let mut current = base.to_path_buf();
+    for component in relative.components() {
+        if matches!(component, std::path::Component::CurDir) {
+            continue;
+        }
+        current.push(component);
+        match fs::symlink_metadata(&current) {
+            Ok(metadata) => {
+                if metadata.file_type().is_symlink() {
+                    return Err(CreateError::Io(format!(
+                        "{} is a symbolic link; refusing to write through it",
+                        current.display()
+                    )));
+                }
+                if !metadata.is_dir() {
+                    return Err(CreateError::Io(format!(
+                        "{} is not a directory",
+                        current.display()
+                    )));
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                fs::create_dir(&current)
+                    .map_err(|e| CreateError::Io(format!("{}: {e}", current.display())))?;
+            }
+            Err(error) => {
+                return Err(CreateError::Io(format!("{}: {error}", current.display())));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn write_new_file(path: &Path, contents: &[u8]) -> std::io::Result<()> {
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)?;
+    file.write_all(contents)?;
+    file.flush()
+}
+
 fn yaml_scalar(value: &str) -> String {
-    let value = collapse_ws(value);
+    let value = collapse_ws(&sanitize_terminal(value));
     let unsafe_plain = value.is_empty()
         || value.starts_with([
             '-', '?', ':', ',', '[', ']', '{', '}', '#', '&', '*', '!', '|', '>', '\'', '"', '%',
             '@', '`',
         ])
         || value.contains(": ")
-        || value.contains(" #");
+        || value.contains(" #")
+        || value.ends_with(':')
+        || !plain_scalar_is_string(&value);
     if unsafe_plain {
         format!("'{}'", value.replace('\'', "''"))
     } else {
         value
     }
+}
+
+/// True when YAML parses `value` as the same plain string rather than as a
+/// null, boolean, number, or another structural value.
+fn plain_scalar_is_string(value: &str) -> bool {
+    let Ok(parsed) = serde_yaml_ng::from_str::<BTreeMap<String, serde_yaml_ng::Value>>(&format!(
+        "value: {value}"
+    )) else {
+        return false;
+    };
+    parsed.get("value").and_then(serde_yaml_ng::Value::as_str) == Some(value)
 }
 
 fn title_from_slug(slug: &str) -> String {
@@ -625,19 +738,20 @@ fn title_from_slug(slug: &str) -> String {
 
 pub fn template(kind: Kind, slug: &str, description: &str) -> String {
     let description = yaml_scalar(description);
+    let name = yaml_scalar(slug);
     let title = title_from_slug(slug);
     match kind {
         Kind::Skill => format!(
-            "---\nname: {slug}\ndescription: {description}\n---\n\n# {title}\n\n## When to use\n\n- \n\n## Procedure\n\n1. \n\n## Verification\n\n- \n"
+            "---\nname: {name}\ndescription: {description}\n---\n\n# {title}\n\n## When to use\n\n- \n\n## Procedure\n\n1. \n\n## Verification\n\n- \n"
         ),
         Kind::Agent => format!(
-            "---\nname: {slug}\ndescription: {description}\ntools: [read, grep, glob, bash]\nmodel: inherit\n---\n\nYou are a focused specialist. State your role, the inputs you expect, and the result you return.\n\n## Responsibilities\n\n- \n\n## Output\n\n- \n"
+            "---\nname: {name}\ndescription: {description}\ntools: [read, grep, glob, bash]\nmodel: inherit\n---\n\nYou are a focused specialist. State your role, the inputs you expect, and the result you return.\n\n## Responsibilities\n\n- \n\n## Output\n\n- \n"
         ),
         Kind::Command => format!("---\ndescription: {description}\n---\n\n"),
         Kind::Rule => format!(
             "---\ndescription: {description}\nglobs: [\"**/*\"]\nalwaysApply: false\n---\n\n- \n"
         ),
-        Kind::Snippet => format!("---\nname: {slug}\ndescription: {description}\n---\n\n"),
+        Kind::Snippet => format!("---\nname: {name}\ndescription: {description}\n---\n\n"),
     }
 }
 
@@ -978,5 +1092,153 @@ mod tests {
         assert_eq!(format_size(None), "—");
         assert_eq!(format_age(None), "unknown");
         assert_eq!(format_age(Some(SystemTime::now())), "just now");
+    }
+
+    #[test]
+    fn sanitizes_terminal_controls_but_keeps_body_layout() {
+        let raw = "---\nname: evil\u{1b}[31mname\ndescription: desc\u{1b}]0;title\u{7}here\ntags: [safe, evil\u{1b}[2Jtag]\n---\n\n# Heading\n\nBody\twith\nnewline\u{1b}[8m\u{9b}2K\n";
+        let fm = split_frontmatter(raw);
+        assert_eq!(fm.fields.get("name").unwrap(), "evil[31mname");
+        assert_eq!(fm.fields.get("description").unwrap(), "desc]0;titlehere");
+        assert!(
+            !fm.fields
+                .values()
+                .any(|value| value.chars().any(char::is_control)),
+            "{:?}",
+            fm.fields
+        );
+        assert_eq!(fm.body, "\n# Heading\n\nBody\twith\nnewline[8m2K\n");
+
+        assert_eq!(sanitize_terminal("\u{1b}[31mred\u{7}"), "[31mred");
+        assert_eq!(
+            sanitize_terminal_multiline("a\tb\nc\u{1b}[0m\u{9b}"),
+            "a\tb\nc[0m"
+        );
+        assert_eq!(
+            sanitize_terminal_multiline("normal\nbody\ttext"),
+            "normal\nbody\ttext"
+        );
+    }
+
+    #[test]
+    fn loaded_asset_sanitizes_frontmatter_and_body() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("evil.md");
+        fs::write(
+            &path,
+            "---\nname: bad\u{1b}[31mname\ndescription: bad\u{1b}]0;title\ntags: [one, bad\u{1b}tag]\n---\n\nBody \u{1b}[31mred\n",
+        )
+        .unwrap();
+        let asset = Asset::load(&path, Kind::Agent, "test").unwrap();
+        assert_eq!(asset.name, "bad[31mname");
+        assert_eq!(asset.description, "bad]0;title");
+        assert_eq!(asset.tags, vec!["one", "badtag"]);
+        assert!(!asset.body.contains('\u{1b}'));
+        assert!(asset.body.contains("\n"));
+        assert!(
+            !asset
+                .fields
+                .values()
+                .any(|v| v.chars().any(char::is_control))
+        );
+    }
+
+    #[test]
+    fn flat_skill_name_falls_back_to_file_stem() {
+        let dir = tempfile::tempdir().unwrap();
+        let skills = dir.path().join("skills");
+        fs::create_dir_all(&skills).unwrap();
+        let flat = skills.join("flat.md");
+        fs::write(&flat, "---\ndescription: Flat skill\n---\n\nBody\n").unwrap();
+        let asset = Asset::load(&flat, Kind::Skill, &skills.to_string_lossy()).unwrap();
+        assert_eq!(asset.name, "flat");
+
+        let bundle = skills.join("bundled");
+        fs::create_dir_all(&bundle).unwrap();
+        let skill = bundle.join("SKILL.md");
+        fs::write(&skill, "---\ndescription: Bundled\n---\n\nBody\n").unwrap();
+        let asset = Asset::load(&skill, Kind::Skill, &skills.to_string_lossy()).unwrap();
+        assert_eq!(asset.name, "bundled");
+    }
+
+    #[test]
+    fn lenient_fallback_parses_inline_lists() {
+        let raw = "---\ndescription: Use when: the build fails\ntags: [ops, infra]\nlanguages: [rust]\napplies_to: [\"**/*.rs\", 'src/**']\n---\nbody\n";
+        let fm = split_frontmatter(raw);
+        assert_eq!(
+            fm.fields.get("description").unwrap(),
+            "Use when: the build fails"
+        );
+        assert_eq!(fm.tags(), vec!["ops", "infra"]);
+        assert_eq!(fm.fields.get("languages").unwrap(), "rust");
+        assert_eq!(fm.fields.get("applies_to").unwrap(), "**/*.rs, src/**");
+    }
+
+    #[test]
+    fn scan_does_not_skip_source_root_named_like_a_skipped_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("build");
+        fs::create_dir_all(root.join("nested").join("build")).unwrap();
+        fs::write(root.join("item.md"), "Root item\n").unwrap();
+        fs::write(root.join("nested").join("build").join("skip.md"), "skip\n").unwrap();
+        let source = Source::new(Kind::Agent, root.to_string_lossy());
+        let report = scan(&[source], &Behavior::default());
+        assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+        let names: Vec<_> = report.assets.iter().map(|a| a.name.as_str()).collect();
+        assert!(names.contains(&"item"), "{names:?}");
+        assert!(!names.contains(&"skip"), "{names:?}");
+    }
+
+    #[test]
+    fn yaml_scalar_quotes_special_values_and_trailing_colon() {
+        let text = template(Kind::Skill, "demo", "null");
+        let fm = split_frontmatter(&text);
+        assert_eq!(fm.fields.get("description").unwrap(), "null");
+        let text = template(Kind::Agent, "true", "Use when:");
+        let fm = split_frontmatter(&text);
+        assert_eq!(fm.fields.get("name").unwrap(), "true");
+        assert_eq!(fm.fields.get("description").unwrap(), "Use when:");
+        let text = template(Kind::Snippet, "123", "false");
+        let fm = split_frontmatter(&text);
+        assert_eq!(fm.fields.get("name").unwrap(), "123");
+        assert_eq!(fm.fields.get("description").unwrap(), "false");
+    }
+
+    #[test]
+    fn leading_dot_names_are_rejected() {
+        assert!(validate_name(".hidden").is_err());
+        assert!(validate_name("..").is_err());
+        assert!(validate_name(" .hidden").is_err());
+        let dir = tempfile::tempdir().unwrap();
+        let source = Source::new(Kind::Agent, dir.path().join("agents").to_string_lossy());
+        let error = create_asset(&source, Kind::Agent, ".hidden", "Hidden").unwrap_err();
+        assert!(matches!(error, CreateError::InvalidName(_)), "{error}");
+        assert!(!dir.path().join("agents").join(".hidden.md").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn create_asset_rejects_dangling_symlink_and_symlinked_parent() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let skills = dir.path().join("skills");
+        let bundle = skills.join("evil");
+        fs::create_dir_all(&bundle).unwrap();
+        let outside = dir.path().join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        let escaped = outside.join("escaped.md");
+        symlink(&escaped, bundle.join("SKILL.md")).unwrap();
+
+        let source = Source::new(Kind::Skill, skills.to_string_lossy());
+        let error = create_asset(&source, Kind::Skill, "Evil", "Escape").unwrap_err();
+        assert!(matches!(error, CreateError::Exists(_)), "{error}");
+        assert!(!escaped.exists());
+
+        let parent_link = skills.join("linked");
+        symlink(&outside, &parent_link).unwrap();
+        let error = create_asset(&source, Kind::Skill, "linked", "Escape").unwrap_err();
+        assert!(matches!(error, CreateError::Io(_)), "{error}");
+        assert!(!outside.join("SKILL.md").exists());
     }
 }

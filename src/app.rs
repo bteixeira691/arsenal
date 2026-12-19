@@ -17,7 +17,7 @@ use crate::config::{self, Config, Level, Source};
 use crate::context;
 use crate::history;
 use crate::install;
-use crate::keys::{Action, Chord, Keymap, Resolution};
+use crate::keys::{Action, Chord, Key, KeySeq, Keymap, Resolution};
 use crate::lint;
 use crate::search::{self, SortMode};
 use crate::suggest;
@@ -166,6 +166,23 @@ fn char_to_byte(text: &str, char_index: usize) -> usize {
         .nth(char_index)
         .map(|(byte, _)| byte)
         .unwrap_or(text.len())
+}
+
+fn reserved_normal_chord(chord: Chord) -> bool {
+    match chord.key {
+        Key::Backspace
+        | Key::Left
+        | Key::Right
+        | Key::Up
+        | Key::Down
+        | Key::Home
+        | Key::End
+        | Key::PageUp
+        | Key::PageDown
+        | Key::Esc => true,
+        Key::Char('c') | Key::Char('C') if chord.mods.ctrl => true,
+        _ => false,
+    }
 }
 
 /// Apply editing keys to a text input. Returns whether the value changed.
@@ -708,6 +725,8 @@ pub struct App {
     pub help_scroll: u16,
     pub preview_scroll: u16,
     pub preview_max_scroll: u16,
+    pub lint_max_scroll: u16,
+    pub history_top: usize,
     pub show_preview: bool,
     pub theme_preset_override: Option<String>,
     pub keys: Keymap,
@@ -779,6 +798,8 @@ impl App {
             help_scroll: 0,
             preview_scroll: 0,
             preview_max_scroll: 0,
+            lint_max_scroll: u16::MAX,
+            history_top: 0,
             show_preview,
             theme_preset_override: None,
             keys,
@@ -924,6 +945,10 @@ impl App {
     }
 
     fn open_lint(&mut self) {
+        if self.view != View::Assets {
+            self.set_status("Switch to the assets tab to lint an asset", Level::Warning);
+            return;
+        }
         let Some(asset) = self.current() else {
             self.set_status("No asset selected", Level::Warning);
             return;
@@ -934,6 +959,7 @@ impl App {
             self.set_status(format!("No lint issues in {label}"), Level::Success);
             return;
         }
+        self.lint_max_scroll = u16::MAX;
         self.lint_view = Some(LintState {
             label,
             diagnostics: report.diagnostics,
@@ -943,6 +969,13 @@ impl App {
     }
 
     fn open_history(&mut self) {
+        if self.view != View::Assets {
+            self.set_status(
+                "Switch to the assets tab to view asset history",
+                Level::Warning,
+            );
+            return;
+        }
         let Some(asset) = self.current() else {
             self.set_status("No asset selected", Level::Warning);
             return;
@@ -955,6 +988,7 @@ impl App {
                 self.set_status(format!("No history for {label}"), Level::Warning);
             }
             Ok(entries) => {
+                self.history_top = 0;
                 self.history_view = Some(HistoryState {
                     label,
                     path,
@@ -970,6 +1004,13 @@ impl App {
     }
 
     fn export_current(&mut self) {
+        if self.view != View::Assets {
+            self.set_status(
+                "Switch to the assets tab to export an asset",
+                Level::Warning,
+            );
+            return;
+        }
         if self.busy() {
             self.set_status("Another operation is still running", Level::Warning);
             return;
@@ -1002,6 +1043,7 @@ impl App {
     }
 
     fn on_lint(&mut self, key: KeyEvent) {
+        let max_scroll = self.lint_max_scroll;
         let Some(view) = self.lint_view.as_mut() else {
             self.mode = Mode::Normal;
             return;
@@ -1012,10 +1054,31 @@ impl App {
                 self.mode = Mode::Normal;
             }
             KeyCode::Down | KeyCode::Char('j') => {
-                view.scroll = view.scroll.saturating_add(1);
+                view.scroll = if view.scroll == u16::MAX {
+                    if max_scroll == u16::MAX {
+                        u16::MAX
+                    } else {
+                        max_scroll
+                    }
+                } else {
+                    let next = view.scroll.saturating_add(1);
+                    if max_scroll == u16::MAX {
+                        next
+                    } else {
+                        next.min(max_scroll)
+                    }
+                };
             }
             KeyCode::Up | KeyCode::Char('k') => {
-                view.scroll = view.scroll.saturating_sub(1);
+                view.scroll = if view.scroll == u16::MAX {
+                    if max_scroll == u16::MAX {
+                        0
+                    } else {
+                        max_scroll.saturating_sub(1)
+                    }
+                } else {
+                    view.scroll.saturating_sub(1)
+                };
             }
             KeyCode::Char('g') => view.scroll = 0,
             KeyCode::Char('G') => view.scroll = u16::MAX,
@@ -1449,6 +1512,12 @@ impl App {
                     self.bundled = Some(state);
                     return;
                 };
+                if self.busy() {
+                    state.error = Some("another operation is still running".into());
+                    self.bundled = Some(state);
+                    self.set_status("Another operation is still running", Level::Warning);
+                    return;
+                }
                 let force = key.code == KeyCode::Char('f');
                 if !force && destination.status == bundled::BundledStatus::Current {
                     state.error = Some("Already up to date — press f to force reinstall.".into());
@@ -1694,7 +1763,15 @@ impl App {
     }
 
     fn run_sync(&mut self, query: &str) {
+        if self.busy() {
+            self.set_status("Another operation is still running", Level::Warning);
+            return;
+        }
         let query = query.trim();
+        if query.is_empty() && self.view != View::Assets {
+            self.set_status("Switch to the assets tab to sync an asset", Level::Warning);
+            return;
+        }
         let asset = if query.is_empty() {
             match self.current().cloned() {
                 Some(asset) => asset,
@@ -1790,6 +1867,8 @@ impl App {
     }
 
     fn reveal_path(&mut self, path: &Path) {
+        self.view = View::Assets;
+        self.focus = Focus::List;
         self.select_path(path);
         let visible = self
             .current()
@@ -1867,6 +1946,7 @@ impl App {
             }
             Mode::Edit => {
                 if !self.saving
+                    && !self.discard_prompt
                     && let Some(editor) = self.editor.as_mut()
                     && editor.textarea.insert_str(&clean)
                 {
@@ -2089,6 +2169,12 @@ impl App {
         let Some(mut form) = self.install.take() else {
             return;
         };
+        if self.busy() {
+            form.error = Some("another operation is still running".into());
+            self.install = Some(form);
+            self.set_status("Another operation is still running", Level::Warning);
+            return;
+        }
         form.error = None;
         let url = form.url.value.trim().to_string();
         if url.is_empty() {
@@ -2378,6 +2464,14 @@ impl App {
     }
 
     fn open_editor(&mut self) {
+        if self.view != View::Assets {
+            self.set_status("Switch to the assets tab to edit an asset", Level::Warning);
+            return;
+        }
+        if self.busy() {
+            self.set_status("Another operation is still running", Level::Warning);
+            return;
+        }
         let Some(asset) = self.current() else {
             return;
         };
@@ -2408,7 +2502,8 @@ impl App {
     }
 
     fn save_editor(&mut self) {
-        if self.saving {
+        if self.busy() || self.saving {
+            self.set_status("Another operation is still running", Level::Warning);
             return;
         }
         let bundle = self
@@ -2505,6 +2600,12 @@ impl App {
         let Some(mut form) = self.source_form.take() else {
             return;
         };
+        if self.busy() {
+            form.error = Some("another operation is still running".into());
+            self.source_form = Some(form);
+            self.set_status("Another operation is still running", Level::Warning);
+            return;
+        }
         form.error = None;
         let path = form.path.value.trim().to_string();
         if path.is_empty() {
@@ -2584,6 +2685,7 @@ impl App {
                 }
                 Err(error) => {
                     editor.capturing = false;
+                    self.set_status(error.clone(), Level::Error);
                     editor.error = Some(error);
                 }
             }
@@ -2615,7 +2717,10 @@ impl App {
                         editor.error = None;
                         self.set_status(format!("Unbound {}", action.as_str()), Level::Warning);
                     }
-                    Err(error) => editor.error = Some(error),
+                    Err(error) => {
+                        self.set_status(error.clone(), Level::Error);
+                        editor.error = Some(error);
+                    }
                 }
             }
             KeyCode::Char('r') => {
@@ -2628,7 +2733,10 @@ impl App {
                             Level::Info,
                         );
                     }
-                    Err(error) => editor.error = Some(error),
+                    Err(error) => {
+                        self.set_status(error.clone(), Level::Error);
+                        editor.error = Some(error);
+                    }
                 }
             }
             _ => {}
@@ -2637,6 +2745,53 @@ impl App {
     }
 
     fn apply_key_change(&mut self, action: Action, sequence: Option<&str>) -> Result<(), String> {
+        if let Some(raw) = sequence {
+            let raw = raw.trim();
+            if !raw.is_empty() {
+                let parsed = KeySeq::parse(raw)?;
+                if let Some(chord) = parsed.0.iter().find(|chord| reserved_normal_chord(**chord)) {
+                    return Err(format!("`{chord}` is reserved in normal mode"));
+                }
+                for other in Action::ALL {
+                    if other == action {
+                        continue;
+                    }
+                    let Some(other_raw) = self.cfg.keys.get(other.as_str()) else {
+                        continue;
+                    };
+                    let other_raw = other_raw.trim();
+                    if other_raw.is_empty() {
+                        continue;
+                    }
+                    let Ok(other_seq) = KeySeq::parse(other_raw) else {
+                        continue;
+                    };
+                    if other_seq == parsed {
+                        return Err(format!(
+                            "`{}` is already bound to {}",
+                            parsed.display(),
+                            other.as_str()
+                        ));
+                    }
+                    if parsed.0.starts_with(&other_seq.0) {
+                        return Err(format!(
+                            "`{}` conflicts with {} (`{}`) as a prefix",
+                            parsed.display(),
+                            other.as_str(),
+                            other_seq.display()
+                        ));
+                    }
+                    if other_seq.0.starts_with(&parsed.0) {
+                        return Err(format!(
+                            "`{}` conflicts with {} (`{}`) as a prefix",
+                            parsed.display(),
+                            other.as_str(),
+                            other_seq.display()
+                        ));
+                    }
+                }
+            }
+        }
         config::set_key(&self.config_path, action.as_str(), sequence)?;
         let (cfg, warnings) =
             config::load(&self.config_path).map_err(|error| format!("{error:#}"))?;
@@ -2799,7 +2954,9 @@ impl App {
                 self.open_source_form(kind);
             }
             Action::Edit => {
-                if self.view == View::Assets
+                if self.busy() {
+                    self.set_status("Another operation is still running", Level::Warning);
+                } else if self.view == View::Assets
                     && let Some(asset) = self.current()
                 {
                     self.effects.push(Effect::EditAsset {
@@ -2809,7 +2966,9 @@ impl App {
                 }
             }
             Action::Delete => {
-                if self.view == View::Assets
+                if self.busy() {
+                    self.set_status("Another operation is still running", Level::Warning);
+                } else if self.view == View::Assets
                     && let Some(asset) = self.current()
                 {
                     let path = asset.path.clone();
@@ -2843,25 +3002,29 @@ impl App {
                 }
             }
             Action::Rescan => {
-                self.reload(true);
-                let level = if self.warnings.is_empty() {
-                    Level::Success
+                if self.busy() {
+                    self.set_status("Another operation is still running", Level::Warning);
                 } else {
-                    Level::Warning
-                };
-                self.set_status(
-                    format!(
-                        "Scanned {} asset(s) from {} source(s){}",
-                        self.assets.len(),
-                        self.active_sources,
-                        if self.warnings.is_empty() {
-                            String::new()
-                        } else {
-                            format!(" · {} warning(s)", self.warnings.len())
-                        }
-                    ),
-                    level,
-                );
+                    self.reload(true);
+                    let level = if self.warnings.is_empty() {
+                        Level::Success
+                    } else {
+                        Level::Warning
+                    };
+                    self.set_status(
+                        format!(
+                            "Scanned {} asset(s) from {} source(s){}",
+                            self.assets.len(),
+                            self.active_sources,
+                            if self.warnings.is_empty() {
+                                String::new()
+                            } else {
+                                format!(" · {} warning(s)", self.warnings.len())
+                            }
+                        ),
+                        level,
+                    );
+                }
             }
             Action::Config => self.effects.push(Effect::EditConfig),
             Action::Down => self.move_selection(1, false),
@@ -2943,6 +3106,12 @@ impl App {
         let Some(mut form) = self.form.take() else {
             return;
         };
+        if self.busy() {
+            form.error = Some("another operation is still running".into());
+            self.form = Some(form);
+            self.set_status("Another operation is still running", Level::Warning);
+            return;
+        }
         form.error = None;
         if let Err(message) = asset::validate_name(&form.name.value) {
             form.error = Some(message);
@@ -2996,23 +3165,38 @@ impl App {
     }
 
     fn perform_delete(&mut self, path: &Path, label: &str) {
-        let bundle = self
+        if self.busy() {
+            self.set_status("Another operation is still running", Level::Warning);
+            return;
+        }
+        let asset = self
             .assets
             .iter()
-            .find(|asset| paths_equal(&asset.path, path))
-            .map(Asset::is_bundle)
-            .unwrap_or(false);
+            .find(|asset| paths_equal(&asset.path, path));
+        let bundle = asset.is_some_and(Asset::is_bundle);
+        let target = if bundle {
+            asset
+                .and_then(|asset| asset.path.parent())
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| path.to_path_buf())
+        } else {
+            path.to_path_buf()
+        };
         let _ = history::snapshot_before_write(
             &self.data_dir.join("history"),
-            path,
+            &target,
             bundle,
             "delete",
             &self.cfg.history,
         );
         let result = if self.cfg.behavior.trash {
-            asset::trash_path(path, &self.data_dir).map(Some)
+            asset::trash_path(&target, &self.data_dir).map(Some)
+        } else if target.is_dir() {
+            fs::remove_dir_all(&target)
+                .map(|()| None)
+                .map_err(|error| error.to_string())
         } else {
-            fs::remove_file(path)
+            fs::remove_file(&target)
                 .map(|()| None)
                 .map_err(|error| error.to_string())
         };
@@ -4469,5 +4653,375 @@ mod tests {
                 status.text
             );
         }
+    }
+
+    fn fake_background(app: &mut App, label: &str) {
+        let (_sender, receiver) = mpsc::channel();
+        app.background = Some(BackgroundJob {
+            receiver,
+            label: label.into(),
+            started: Instant::now(),
+        });
+    }
+
+    #[test]
+    fn deleting_bundle_moves_or_removes_whole_skill_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let skill = dir.path().join("skills").join("demo");
+        fs::create_dir_all(skill.join("scripts")).unwrap();
+        let path = skill.join("SKILL.md");
+        fs::write(&path, "---\nname: demo\ndescription: Demo\n---\n").unwrap();
+        fs::write(skill.join("scripts/run.sh"), "echo hi\n").unwrap();
+
+        let mut app = app_with_sources(dir.path());
+        app.data_dir = dir.path().join("data");
+        assert_eq!(app.current().unwrap().path, path);
+        assert!(
+            history::list(&app.data_dir.join("history"), &path, true)
+                .unwrap()
+                .is_empty()
+        );
+
+        app.on_key(key(KeyCode::Char('d')));
+        assert_eq!(app.mode, Mode::Confirm);
+        app.on_key(key(KeyCode::Char('y')));
+        assert!(!skill.exists(), "whole skill directory should be moved");
+        assert!(!skill.join("scripts/run.sh").exists());
+        assert!(app.assets.is_empty());
+        let entries = history::list(&app.data_dir.join("history"), &path, true).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert!(
+            entries[0]
+                .files
+                .iter()
+                .any(|file| file.path.ends_with("scripts/run.sh"))
+        );
+        let mut trashed_bundle = None;
+        for stamp in fs::read_dir(app.data_dir.join("trash")).unwrap() {
+            for entry in fs::read_dir(stamp.unwrap().path()).unwrap() {
+                let entry = entry.unwrap();
+                if entry.file_name() == "demo" {
+                    trashed_bundle = Some(entry.path());
+                }
+            }
+        }
+        let trashed_bundle = trashed_bundle.expect("bundle directory should be in trash");
+        assert!(trashed_bundle.is_dir());
+        assert!(trashed_bundle.join("scripts/run.sh").is_file());
+
+        let direct = dir.path().join("skills").join("direct");
+        fs::create_dir_all(direct.join("nested")).unwrap();
+        let direct_path = direct.join("SKILL.md");
+        fs::write(
+            &direct_path,
+            "---\nname: direct\ndescription: Direct\n---\n",
+        )
+        .unwrap();
+        fs::write(direct.join("nested/data.txt"), "x").unwrap();
+        let mut app = app_with_sources(dir.path());
+        app.data_dir = dir.path().join("data2");
+        app.cfg.behavior.trash = false;
+        app.cfg.behavior.confirm_delete = false;
+        app.reveal_path(&direct_path);
+        assert_eq!(app.current().unwrap().path, direct_path);
+        app.on_key(key(KeyCode::Char('d')));
+        assert_eq!(app.mode, Mode::Normal);
+        assert!(!direct.exists(), "whole skill directory should be removed");
+        assert!(app.assets.is_empty());
+    }
+
+    #[test]
+    fn background_job_blocks_conflicting_operations() {
+        let dir = tempfile::tempdir().unwrap();
+        let skill = dir.path().join("skills").join("demo");
+        create_skill(&skill, "demo");
+        let path = skill.join("SKILL.md");
+        let mut app = app_with_sources(dir.path());
+        app.data_dir = dir.path().join("data");
+
+        fake_background(&mut app, "importing");
+        app.on_key(key(KeyCode::Char('e')));
+        assert!(app.effects.is_empty());
+        app.on_key(key(KeyCode::Enter));
+        assert_eq!(app.mode, Mode::Normal);
+        assert!(app.editor.is_none());
+        assert!(app.status.as_ref().unwrap().text.contains("still running"));
+        app.background = None;
+
+        fake_background(&mut app, "importing");
+        app.on_key(key(KeyCode::Char('i')));
+        assert_eq!(app.mode, Mode::Install);
+        type_text(&mut app, "owner/repo");
+        app.on_key(key(KeyCode::Enter));
+        assert_eq!(app.mode, Mode::Install);
+        assert_eq!(app.assets.len(), 1);
+        assert!(
+            app.install
+                .as_ref()
+                .unwrap()
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("still running"))
+        );
+        assert!(app.effects.is_empty());
+        assert!(app.status.as_ref().unwrap().text.contains("still running"));
+        app.mode = Mode::Normal;
+        app.install = None;
+        app.background = None;
+
+        fake_background(&mut app, "importing");
+        app.on_key(key(KeyCode::Char('d')));
+        assert_eq!(app.mode, Mode::Normal);
+        assert!(app.confirm.is_none());
+        assert!(path.exists());
+        let label = app.current().unwrap().name.clone();
+        app.perform_delete(&path, &label);
+        assert!(path.exists());
+        assert_eq!(app.assets.len(), 1);
+        assert!(app.status.as_ref().unwrap().text.contains("still running"));
+        app.background = None;
+
+        app.on_key(key(KeyCode::Enter));
+        assert_eq!(app.mode, Mode::Edit);
+        app.on_key(key(KeyCode::Char('X')));
+        assert!(app.editor.as_ref().unwrap().dirty);
+        fake_background(&mut app, "importing");
+        app.on_key(ctrl(KeyCode::Char('s')));
+        assert!(app.editor.as_ref().unwrap().dirty);
+        assert!(!app.saving);
+        assert_eq!(app.background.as_ref().unwrap().label, "importing");
+        assert!(app.status.as_ref().unwrap().text.contains("still running"));
+        app.background = None;
+        app.editor = None;
+        app.discard_prompt = false;
+        app.mode = Mode::Normal;
+
+        fake_background(&mut app, "importing");
+        app.run_command("sync");
+        assert!(app.status.as_ref().unwrap().text.contains("still running"));
+
+        app.mode = Mode::History;
+        app.history_view = Some(HistoryState {
+            label: "demo".into(),
+            path: path.clone(),
+            bundle: true,
+            entries: Vec::new(),
+            selected: 0,
+            confirm_restore: false,
+        });
+        app.on_key(key(KeyCode::Char('r')));
+        assert!(app.history_view.as_ref().unwrap().confirm_restore);
+        app.on_key(key(KeyCode::Char('y')));
+        assert!(app.history_view.is_some());
+        assert!(app.background.is_some());
+        assert!(app.status.as_ref().unwrap().text.contains("still running"));
+        app.mode = Mode::Normal;
+        app.history_view = None;
+        app.background = None;
+
+        fake_background(&mut app, "importing");
+        app.on_key(key(KeyCode::Char('a')));
+        type_text(&mut app, "fresh");
+        app.on_key(key(KeyCode::Tab));
+        type_text(&mut app, "Fresh skill");
+        app.on_key(key(KeyCode::Enter));
+        assert_eq!(app.mode, Mode::Form);
+        assert!(
+            app.form
+                .as_ref()
+                .unwrap()
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("still running"))
+        );
+        assert!(!dir.path().join("skills").join("fresh").exists());
+    }
+
+    #[test]
+    fn keymap_rejects_conflicting_and_reserved_bindings() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("config.toml"),
+            "[behavior]\nscan_depth = 2\n",
+        )
+        .unwrap();
+        let mut app = app_with_sources(dir.path());
+        assert_eq!(app.keys.keys_for(Action::Quit).as_deref(), Some("q"));
+
+        let error = app.apply_key_change(Action::Quit, Some("j")).unwrap_err();
+        assert!(error.contains("down"), "{error}");
+        assert_eq!(app.keys.keys_for(Action::Quit).as_deref(), Some("q"));
+        assert_eq!(app.cfg.keys.get("quit").map(String::as_str), Some("q"));
+        assert!(!config::keys_path(&app.config_path).exists());
+
+        for sequence in [
+            "esc",
+            "backspace",
+            "ctrl-c",
+            "left",
+            "right",
+            "up",
+            "down",
+            "home",
+            "end",
+            "pageup",
+            "pagedown",
+            "ctrl-left",
+            "ctrl-right",
+        ] {
+            let error = app
+                .apply_key_change(Action::Lint, Some(sequence))
+                .unwrap_err();
+            assert!(error.contains("reserved"), "{sequence}: {error}");
+        }
+        assert_eq!(app.keys.keys_for(Action::Lint).as_deref(), Some("L"));
+        assert!(!config::keys_path(&app.config_path).exists());
+
+        let error = app.apply_key_change(Action::Quit, Some("g")).unwrap_err();
+        assert!(error.contains("prefix"), "{error}");
+        assert!(!config::keys_path(&app.config_path).exists());
+
+        app.apply_key_change(Action::Quit, Some("X")).unwrap();
+        assert_eq!(app.keys.keys_for(Action::Quit).as_deref(), Some("X"));
+        assert!(config::keys_path(&app.config_path).exists());
+    }
+
+    #[test]
+    fn keymap_editor_surfaces_conflict_error_without_persisting() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("config.toml"),
+            "[behavior]\nscan_depth = 2\n",
+        )
+        .unwrap();
+        let mut app = app_with_sources(dir.path());
+        app.on_key(key(KeyCode::Char('g')));
+        app.on_key(key(KeyCode::Char('k')));
+        assert_eq!(app.mode, Mode::Keymap);
+        app.on_key(key(KeyCode::Enter));
+        assert!(app.keymap_editor.as_ref().unwrap().capturing);
+        app.on_key(key(KeyCode::Char('j')));
+        let editor = app.keymap_editor.as_ref().unwrap();
+        assert!(!editor.capturing);
+        assert!(
+            editor
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("down"))
+        );
+        assert_eq!(app.keys.keys_for(Action::Quit).as_deref(), Some("q"));
+        assert!(!config::keys_path(&app.config_path).exists());
+        assert_eq!(app.status.as_ref().unwrap().level, Level::Error);
+    }
+
+    #[test]
+    fn reveal_path_switches_view_and_sources_guard_asset_actions() {
+        let dir = tempfile::tempdir().unwrap();
+        let skill = dir.path().join("skills").join("demo");
+        create_skill(&skill, "demo");
+        let agents = dir.path().join("agents");
+        fs::create_dir_all(&agents).unwrap();
+        fs::write(
+            agents.join("reviewer.md"),
+            "---\nname: reviewer\ndescription: Reviews\n---\n",
+        )
+        .unwrap();
+        let mut app = app_with_sources(dir.path());
+        app.data_dir = dir.path().join("data");
+
+        app.query = "reviewer".into();
+        app.recompute();
+        app.run_command("sources");
+        assert_eq!(app.view, View::Sources);
+        app.focus = Focus::Preview;
+        let target = skill.join("SKILL.md");
+        app.reveal_path(&target);
+        assert_eq!(app.view, View::Assets);
+        assert_eq!(app.focus, Focus::List);
+        assert!(app.query.is_empty());
+        assert_eq!(app.kind_filter, None);
+        assert_eq!(app.current().unwrap().path, target);
+
+        app.run_command("sources");
+        assert_eq!(app.view, View::Sources);
+        let before = app.current().map(|asset| asset.path.clone());
+        for code in [
+            KeyCode::Char('L'),
+            KeyCode::Char('H'),
+            KeyCode::Char('x'),
+            KeyCode::Char('d'),
+            KeyCode::Char('e'),
+            KeyCode::Enter,
+        ] {
+            app.on_key(key(code));
+            assert_eq!(app.mode, Mode::Normal, "{code:?}");
+            assert!(app.lint_view.is_none(), "{code:?}");
+            assert!(app.history_view.is_none(), "{code:?}");
+            assert!(app.confirm.is_none(), "{code:?}");
+            assert!(app.editor.is_none(), "{code:?}");
+            assert!(app.background.is_none(), "{code:?}");
+            assert!(app.install.is_none(), "{code:?}");
+            assert!(app.effects.is_empty(), "{code:?}");
+        }
+        for command in ["lint", "history", "export", "inline", "sync"] {
+            app.run_command(command);
+            assert_eq!(app.mode, Mode::Normal, "{command}");
+            assert!(app.lint_view.is_none(), "{command}");
+            assert!(app.history_view.is_none(), "{command}");
+            assert!(app.editor.is_none(), "{command}");
+            assert!(app.background.is_none(), "{command}");
+            assert!(app.effects.is_empty(), "{command}");
+        }
+        assert_eq!(app.current().map(|asset| asset.path.clone()), before);
+        assert_eq!(app.view, View::Sources);
+    }
+
+    #[test]
+    fn lint_scroll_recovers_from_bottom_and_clamps() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_with_sources(dir.path());
+        app.lint_max_scroll = 20;
+        app.lint_view = Some(LintState {
+            label: "skill demo".into(),
+            diagnostics: Vec::new(),
+            scroll: 0,
+        });
+        app.mode = Mode::Lint;
+        app.on_key(key(KeyCode::Char('G')));
+        assert_eq!(app.lint_view.as_ref().unwrap().scroll, u16::MAX);
+        app.on_key(key(KeyCode::Char('k')));
+        assert_eq!(app.lint_view.as_ref().unwrap().scroll, 19);
+        app.on_key(key(KeyCode::Char('j')));
+        assert_eq!(app.lint_view.as_ref().unwrap().scroll, 20);
+        app.on_key(key(KeyCode::Char('j')));
+        assert_eq!(app.lint_view.as_ref().unwrap().scroll, 20);
+    }
+
+    #[test]
+    fn paste_during_discard_prompt_does_not_mutate_editor() {
+        let dir = tempfile::tempdir().unwrap();
+        let skill = dir.path().join("skills").join("demo");
+        fs::create_dir_all(&skill).unwrap();
+        let path = skill.join("SKILL.md");
+        let original = "---\nname: demo\ndescription: Demo\n---\n";
+        fs::write(&path, original).unwrap();
+        let mut app = app_with_sources(dir.path());
+        app.on_key(key(KeyCode::Enter));
+        app.on_key(key(KeyCode::Char('Y')));
+        let before = app.editor.as_ref().unwrap().textarea.lines().join("\n");
+        app.on_key(key(KeyCode::Esc));
+        assert!(app.discard_prompt);
+        app.on_paste("PASTED");
+        let after = app.editor.as_ref().unwrap().textarea.lines().join("\n");
+        assert_eq!(after, before);
+        assert!(app.editor.as_ref().unwrap().dirty);
+        assert!(app.discard_prompt);
+        assert_eq!(app.mode, Mode::Edit);
+        app.on_key(key(KeyCode::Char('n')));
+        assert!(!app.discard_prompt);
+        app.on_paste("Z");
+        let pasted = app.editor.as_ref().unwrap().textarea.lines().join("\n");
+        assert_ne!(pasted, before);
+        assert!(pasted.contains('Z'));
     }
 }
