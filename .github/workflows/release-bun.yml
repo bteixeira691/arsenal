@@ -62,14 +62,6 @@ jobs:
             target: aarch64-unknown-linux-gnu
             asset: arsenal-aarch64-unknown-linux-gnu
             linker: aarch64-linux-gnu-gcc
-          - os: macos-latest
-            target: aarch64-apple-darwin
-            asset: arsenal-aarch64-apple-darwin
-            linker: ""
-          - os: macos-latest
-            target: x86_64-apple-darwin
-            asset: arsenal-x86_64-apple-darwin
-            linker: ""
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             asset: arsenal-x86_64-pc-windows-msvc.exe
@@ -123,8 +115,51 @@ jobs:
           path: dist/*
           if-no-files-found: error
 
+  build-macos:
+    needs: validate
+    name: macos
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          targets: aarch64-apple-darwin, x86_64-apple-darwin
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: macos
+
+      - name: Build both macOS targets
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          for target in aarch64-apple-darwin x86_64-apple-darwin; do
+            cargo build --release --locked --target "$target"
+            source="target/$target/release/arsenal"
+            asset="arsenal-$target"
+            cp "$source" "dist/$asset"
+            chmod +x "dist/$asset"
+            node -e '
+              const fs = require("node:fs");
+              const crypto = require("node:crypto");
+              const path = process.argv[1];
+              const hash = crypto.createHash("sha256").update(fs.readFileSync(path)).digest("hex");
+              process.stdout.write(hash + "\n");
+            ' "dist/$asset" > "dist/$asset.sha256"
+          done
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: macos-binaries
+          path: dist/*
+          if-no-files-found: error
+
   release:
-    needs: build
+    needs: [build, build-macos]
     runs-on: ubuntu-latest
     permissions:
       contents: write
