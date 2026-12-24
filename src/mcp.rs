@@ -11,14 +11,14 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::UNIX_EPOCH;
+use std::time::{Instant, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
+use base64::Engine;
 use fuzzy_matcher::skim::SkimMatcherV2;
 use serde_json::{Value, json};
 use walkdir::WalkDir;
 
-use crate::ai;
 use crate::asset::{self, Asset, Kind};
 use crate::bundled;
 use crate::config::{self, Config, Source};
@@ -27,11 +27,31 @@ use crate::history;
 use crate::install;
 use crate::integrations;
 use crate::lint;
-use crate::runs;
 use crate::search::{self, SortMode};
 use crate::suggest;
 use crate::sync;
 use crate::transfer;
+
+pub(crate) const TOOL_NAMES: [&str; 18] = [
+    "list_assets",
+    "read_asset",
+    "create_asset",
+    "write_asset",
+    "delete_asset",
+    "install_asset",
+    "lint_asset",
+    "list_versions",
+    "diff_version",
+    "restore_version",
+    "export_asset",
+    "import_asset",
+    "suggest_skills",
+    "list_duplicates",
+    "sync_asset",
+    "install_bundled_skill",
+    "list_sources",
+    "server_health",
+];
 
 const LATEST_PROTOCOL: &str = "2025-11-25";
 const SUPPORTED_PROTOCOLS: [&str; 4] = ["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"];
@@ -40,6 +60,7 @@ const MAX_SKILL_FILES: usize = 200;
 const MAX_MESSAGE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_READ_BYTES: u64 = 8 * 1024 * 1024;
 
+#[derive(Debug)]
 struct RpcError {
     code: i64,
     message: String,
@@ -112,6 +133,37 @@ impl Server {
         }
     }
 
+    /// Execute one MCP tool and return its decoded JSON payload. Used by the
+    /// A2A and ACP adapters so they share this server's boundaries.
+    pub fn invoke_tool(
+        &mut self,
+        name: &str,
+        arguments: Value,
+    ) -> std::result::Result<Value, String> {
+        let params = json!({ "name": name, "arguments": arguments });
+        match self.call_tool(&params) {
+            Ok(value) => {
+                let is_error = value
+                    .get("isError")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let text = value
+                    .pointer("/content/0/text")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                if is_error {
+                    Err(text)
+                } else if let Some(structured) = value.get("structuredContent") {
+                    Ok(structured.clone())
+                } else {
+                    Ok(serde_json::from_str(&text).unwrap_or(Value::String(text)))
+                }
+            }
+            Err(error) => Err(error.message),
+        }
+    }
+
     fn supports_batches(&self) -> bool {
         matches!(self.protocol.as_str(), "2024-11-05" | "2025-03-26")
     }
@@ -174,9 +226,9 @@ impl Server {
         let outcome = match method {
             "initialize" => Ok(self.initialize(&params)),
             "ping" => Ok(json!({})),
-            "tools/list" => Ok(json!({ "tools": tools() })),
+            "tools/list" => self.list_tools(&params),
             "tools/call" => self.call_tool(&params),
-            "resources/list" => self.list_resources(),
+            "resources/list" => self.list_resources(&params),
             "resources/templates/list" => Ok(json!({ "resourceTemplates": [] })),
             "resources/read" => self.read_resource(&params),
             "logging/setLevel" => Ok(json!({})),
@@ -222,7 +274,7 @@ impl Server {
                  diff_version, and restore_version operate on snapshots; export_asset and import_asset move bundles; \
                  suggest_skills ranks assets for a prompt with optional language, principle, and path context and reports match confidence; list_duplicates finds identical assets and sync_asset copies \
                  one into other configured roots; install_bundled_skill installs Arsenal's bundled skills into a \
-                 documented integration root and configures it as a source; test_asset and list_test_runs record model telemetry. Writes are \
+                 documented integration root and configures it as a source. Writes are \
                  restricted to configured sources; deletes move assets to the trash unless purge is true. Configuration: {}",
                 self.config_path.display()
             )
@@ -255,8 +307,6 @@ impl Server {
             "restore_version" => self.restore_version(&arguments),
             "export_asset" => self.export_asset(&arguments),
             "import_asset" => self.import_asset(&arguments),
-            "test_asset" => self.test_asset(&arguments),
-            "list_test_runs" => self.list_test_runs(&arguments),
             "suggest_skills" => self.suggest_skills(&arguments),
             "list_duplicates" => self.list_duplicates(&arguments),
             "sync_asset" => self.sync_asset(&arguments),
@@ -655,98 +705,6 @@ impl Server {
         serde_json::to_value(report).map_err(|error| ToolError::Failed(error.to_string()))
     }
 
-    fn test_asset(&self, args: &Value) -> ToolResult {
-        let assets = self.scan();
-        let asset = resolve_asset(&assets, args)?;
-        let model = optional_str(args, "model")?
-            .filter(|model| !model.trim().is_empty())
-            .unwrap_or_else(|| self.cfg.ai.model.clone());
-        let message = required_text(args, "message")?;
-        if message.len() as u64 > MAX_READ_BYTES {
-            return Err(ToolError::invalid("message exceeds the maximum test size"));
-        }
-        let mut values = BTreeMap::new();
-        if let Some(Value::Object(map)) = args.get("arguments") {
-            for (key, value) in map {
-                if let Some(value) = value.as_str() {
-                    values.insert(
-                        key.trim_start_matches('$').to_ascii_uppercase(),
-                        value.to_string(),
-                    );
-                }
-            }
-        }
-        let prompt = crate::prompt::build(asset, &values, &self.cfg.ai)
-            .map_err(|error| format!("{error:#}"))?;
-        let prompt_hash = crate::prompt::prompt_hash(&prompt.system);
-        let started = std::time::Instant::now();
-        match ai::run(asset, &self.cfg.ai, &model, &values, &message, &mut |_| {}) {
-            Ok(outcome) => {
-                let record = runs::RunRecord {
-                    at: 0,
-                    kind: asset.kind,
-                    name: asset.name.clone(),
-                    asset_path: asset.path.display().to_string(),
-                    model: model.clone(),
-                    prompt_hash,
-                    prompt_bytes: outcome.prompt.len(),
-                    args: values,
-                    user_message: message.clone(),
-                    response: outcome.completion.text.clone(),
-                    prompt_tokens: outcome.completion.usage.prompt_tokens,
-                    completion_tokens: outcome.completion.usage.completion_tokens,
-                    total_tokens: outcome.completion.usage.total_tokens,
-                    latency_ms: outcome.completion.latency_ms,
-                    ttft_ms: outcome.completion.ttft_ms,
-                    status: "completed".into(),
-                    error: None,
-                };
-                let path = runs::record(&data_root("runs"), asset, record.clone())
-                    .map_err(|error| format!("{error:#}"))?;
-                Ok(json!({
-                    "run": record,
-                    "path": path.display().to_string(),
-                    "inlined_files": outcome.stats.inlined,
-                    "summarized_files": outcome.stats.summarized,
-                    "placeholders": outcome.stats.placeholders
-                }))
-            }
-            Err(error) => {
-                let record = runs::RunRecord {
-                    at: 0,
-                    kind: asset.kind,
-                    name: asset.name.clone(),
-                    asset_path: asset.path.display().to_string(),
-                    model,
-                    prompt_hash,
-                    prompt_bytes: prompt.system.len(),
-                    args: values,
-                    user_message: message,
-                    response: String::new(),
-                    prompt_tokens: None,
-                    completion_tokens: None,
-                    total_tokens: None,
-                    latency_ms: started.elapsed().as_millis() as u64,
-                    ttft_ms: None,
-                    status: "error".into(),
-                    error: Some(format!("{error:#}")),
-                };
-                let _ = runs::record(&data_root("runs"), asset, record);
-                Err(ToolError::Failed(format!("{error:#}")))
-            }
-        }
-    }
-
-    fn list_test_runs(&self, args: &Value) -> ToolResult {
-        let assets = self.scan();
-        let asset = resolve_asset(&assets, args)?;
-        let runs = runs::list(&data_root("runs"), asset).map_err(|error| format!("{error:#}"))?;
-        Ok(json!({
-            "asset": asset_summary(asset),
-            "runs": runs
-        }))
-    }
-
     fn suggest_skills(&self, args: &Value) -> ToolResult {
         let prompt = required_str(args, "prompt")?;
         let kind = optional_kind(args)?;
@@ -1004,7 +962,16 @@ impl Server {
         Ok(json!({ "sources": sources }))
     }
 
-    fn list_resources(&self) -> RpcResult {
+    fn list_tools(&self, params: &Value) -> RpcResult {
+        let (page, next) = paginate(tools(), params, MAX_LIST)?;
+        let mut result = json!({ "tools": page });
+        if let Some(next) = next {
+            result["nextCursor"] = json!(next);
+        }
+        Ok(result)
+    }
+
+    fn list_resources(&self, params: &Value) -> RpcResult {
         let assets = self.scan();
         let resources: Vec<Value> = assets
             .iter()
@@ -1017,9 +984,13 @@ impl Server {
                     "size": asset.size
                 })
             })
-            .take(MAX_LIST)
             .collect();
-        Ok(json!({ "resources": resources }))
+        let (page, next) = paginate(resources, params, MAX_LIST)?;
+        let mut result = json!({ "resources": page });
+        if let Some(next) = next {
+            result["nextCursor"] = json!(next);
+        }
+        Ok(result)
     }
 
     fn read_resource(&self, params: &Value) -> RpcResult {
@@ -1220,11 +1191,7 @@ fn is_long_call(request: &Value) -> bool {
             .is_some_and(|name| {
                 matches!(
                     name,
-                    "test_asset"
-                        | "install_asset"
-                        | "import_asset"
-                        | "export_asset"
-                        | "restore_version"
+                    "install_asset" | "import_asset" | "export_asset" | "restore_version"
                 )
             })
 }
@@ -1301,13 +1268,25 @@ pub fn serve(cfg: Config, config_path: PathBuf) -> Result<()> {
             let protocol = server.protocol.clone();
             let worker_stdout = Arc::clone(&stdout);
             let worker_active = Arc::clone(&active);
+            let method = request
+                .get("method")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown")
+                .to_string();
             handles.push(thread::spawn(move || {
                 let mut worker = Server {
                     cfg: worker_cfg,
                     config_path: worker_path,
                     protocol,
                 };
+                let started = Instant::now();
                 if let Some(response) = worker.handle(&request) {
+                    let status = if response.get("error").is_some() {
+                        "error"
+                    } else {
+                        "ok"
+                    };
+                    crate::protocol::log_request("mcp", &method, status, started.elapsed());
                     let _ = write_shared(&worker_stdout, &response);
                 }
                 worker_active.fetch_sub(1, Ordering::SeqCst);
@@ -1315,7 +1294,19 @@ pub fn serve(cfg: Config, config_path: PathBuf) -> Result<()> {
             continue;
         }
 
+        let method = request
+            .get("method")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown")
+            .to_string();
+        let started = Instant::now();
         if let Some(response) = server.handle(&request) {
+            let status = if response.get("error").is_some() {
+                "error"
+            } else {
+                "ok"
+            };
+            crate::protocol::log_request("mcp", &method, status, started.elapsed());
             write_shared(&stdout, &response)?;
         }
     }
@@ -1480,14 +1471,56 @@ fn rpc_error(id: Value, code: i64, message: String) -> Value {
 }
 
 fn tool_text(value: Value, is_error: bool) -> Value {
-    let text = match value {
-        Value::String(text) => text,
-        value => serde_json::to_string_pretty(&value).unwrap_or_default(),
+    let text = match &value {
+        Value::String(text) => text.clone(),
+        value => serde_json::to_string_pretty(value).unwrap_or_default(),
     };
-    json!({
+    let mut result = json!({
         "content": [{ "type": "text", "text": text }],
         "isError": is_error
-    })
+    });
+    if !is_error && value.is_object() {
+        result["structuredContent"] = value;
+    }
+    result
+}
+
+fn encode_cursor(offset: usize) -> String {
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(offset.to_string())
+}
+
+fn decode_cursor(params: &Value) -> std::result::Result<usize, RpcError> {
+    match params.get("cursor") {
+        None | Some(Value::Null) => Ok(0),
+        Some(value) => {
+            let cursor = value
+                .as_str()
+                .ok_or_else(|| RpcError::invalid_params("`cursor` must be a string"))?;
+            if cursor.is_empty() {
+                return Ok(0);
+            }
+            let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .decode(cursor)
+                .map_err(|_| RpcError::invalid_params("invalid `cursor`"))?;
+            String::from_utf8(bytes)
+                .map_err(|_| RpcError::invalid_params("invalid `cursor`"))?
+                .parse::<usize>()
+                .map_err(|_| RpcError::invalid_params("invalid `cursor`"))
+        }
+    }
+}
+
+fn paginate<T>(
+    items: Vec<T>,
+    params: &Value,
+    page_size: usize,
+) -> std::result::Result<(Vec<T>, Option<String>), RpcError> {
+    let start = decode_cursor(params)?;
+    let total = items.len();
+    let page: Vec<T> = items.into_iter().skip(start).take(page_size).collect();
+    let end = start.saturating_add(page.len());
+    let next = (end < total).then(|| encode_cursor(end));
+    Ok((page, next))
 }
 
 fn asset_summary(asset: &Asset) -> Value {
@@ -1778,42 +1811,6 @@ fn tools() -> Vec<Value> {
                 "additionalProperties": false
             },
             "annotations": { "destructiveHint": true, "idempotentHint": false }
-        }),
-        json!({
-            "name": "test_asset",
-            "title": "Test asset",
-            "description": "Run an asset as a system prompt against an OpenAI-compatible model and record tokens, latency, and TTFT.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "path": { "type": "string" },
-                    "kind": kind,
-                    "name": { "type": "string" },
-                    "model": { "type": "string", "description": "Defaults to [ai].model" },
-                    "message": { "type": "string" },
-                    "arguments": {
-                        "type": "object",
-                        "additionalProperties": { "type": "string" },
-                        "description": "Values for $PLACEHOLDER names"
-                    }
-                },
-                "anyOf": [{ "required": ["path"] }, { "required": ["name"] }],
-                "required": ["message"],
-                "additionalProperties": false
-            },
-            "annotations": { "destructiveHint": false, "openWorldHint": true }
-        }),
-        json!({
-            "name": "list_test_runs",
-            "title": "List test runs",
-            "description": "List recorded test runs for an asset, newest first.",
-            "inputSchema": {
-                "type": "object",
-                "properties": asset_ref,
-                "anyOf": [{ "required": ["path"] }, { "required": ["name"] }],
-                "additionalProperties": false
-            },
-            "annotations": { "readOnlyHint": true }
         }),
         json!({
             "name": "suggest_skills",
@@ -2540,7 +2537,12 @@ mod tests {
         assert!(response.get("error").is_none(), "{response}");
         let result = &response["result"];
         assert_eq!(result["isError"], false, "{result}");
-        serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap()
+        let parsed: Value =
+            serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
+        if parsed.is_object() {
+            assert_eq!(result["structuredContent"], parsed, "{result}");
+        }
+        parsed
     }
 
     fn call_error(server: &mut Server, name: &str, arguments: Value) -> String {
@@ -2988,6 +2990,36 @@ mod tests {
         assert!(!healthy);
         assert_eq!(value["status"], "unhealthy");
         assert_eq!(value["sources_total"], 0);
+    }
+
+    #[test]
+    fn declared_tool_names_match_the_tools_list() {
+        let declared = tools();
+        let names: Vec<&str> = declared
+            .iter()
+            .filter_map(|tool| tool["name"].as_str())
+            .collect();
+        assert_eq!(names.as_slice(), &TOOL_NAMES);
+    }
+
+    #[test]
+    fn cursor_pagination_round_trips_and_rejects_bad_cursors() {
+        let items: Vec<usize> = (0..25).collect();
+        let (first, next) = paginate(items.clone(), &json!({}), 10).unwrap();
+        assert_eq!(first, (0..10).collect::<Vec<_>>());
+        let cursor = next.expect("next cursor");
+        let (second, next) = paginate(items.clone(), &json!({ "cursor": cursor }), 10).unwrap();
+        assert_eq!(second, (10..20).collect::<Vec<_>>());
+        let cursor = next.expect("next cursor");
+        let (third, next) = paginate(items, &json!({ "cursor": cursor }), 10).unwrap();
+        assert_eq!(third, (20..25).collect::<Vec<_>>());
+        assert!(next.is_none());
+        assert_eq!(
+            paginate(vec![1], &json!({ "cursor": "not-base64" }), 10)
+                .unwrap_err()
+                .code,
+            -32602
+        );
     }
 
     #[test]

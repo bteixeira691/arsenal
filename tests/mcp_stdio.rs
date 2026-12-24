@@ -131,7 +131,7 @@ fn mcp_stdio_round_trip() {
     assert_eq!(mcp.request(2, "ping", json!({}))["result"], json!({}));
 
     let tools = mcp.request(3, "tools/list", json!({}));
-    assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 20);
+    assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 18);
 
     let created = mcp.tool(
         4,
@@ -214,9 +214,6 @@ fn mcp_stdio_round_trip() {
             .iter()
             .any(|item| item["action"] == json!("renamed"))
     );
-
-    let runs = mcp.tool(21, "list_test_runs", json!({ "path": path }));
-    assert_eq!(runs["runs"].as_array().unwrap().len(), 0);
 
     mcp.send_line("{not json");
     let parse_error = mcp.recv();
@@ -807,10 +804,10 @@ fn server_health_reports_bundled_skills() {
     assert_eq!(omp["root"], json!("~/.omp/agent/skills"));
     assert_eq!(omp["status"], json!("outdated"));
     assert!(
-        omp["path"]
-            .as_str()
+        Path::new(omp["path"].as_str().unwrap())
+            .canonicalize()
             .unwrap()
-            .starts_with(&home.canonicalize().unwrap().display().to_string())
+            .starts_with(home.canonicalize().unwrap())
     );
     assert!(installations.iter().all(|entry| {
         matches!(

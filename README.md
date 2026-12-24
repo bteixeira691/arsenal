@@ -1,8 +1,8 @@
 # Arsenal
 
 A terminal UI for the Markdown assets used by coding agents: **skills**,
-**agents**, **commands**, and **rules**. Browse, search, preview, create, edit,
-delete, and install them from one place.
+**agents**, **commands**, **rules**, and **snippets**. Browse, search, preview,
+create, edit, delete, and install them from one place.
 
 Arsenal is local-first. Assets stay as plain Markdown on disk. In the TUI and
 ordinary commands, Arsenal only writes assets inside the source roots you
@@ -11,8 +11,14 @@ given explicit paths — `--dest`, `--integration`, `export --to`, `import`,
 `sync`, and `bundled`, including `--force` replacements — write to those
 destinations. Arsenal also keeps its own state under
 `${XDG_CONFIG_HOME:-~/.config}/arsenal` (configuration) and
-`${XDG_DATA_HOME:-~/.local/share}/arsenal` (history, trash, test runs, and
-exports).
+`${XDG_DATA_HOME:-~/.local/share}/arsenal` (history, trash, and exports).
+
+The same catalog can be served to agents over [MCP](#mcp-server),
+[ACP](#acp-server), and [A2A](#a2a-server).
+
+Full documentation for every configuration option, CLI command, TUI feature,
+and protocol is in [`wiki/`](wiki/Home.md). Release notes are in
+[CHANGELOG.md](CHANGELOG.md) (current release: 0.8.0).
 
 ![Arsenal TUI](images/layout.jpg)
 
@@ -76,6 +82,8 @@ arsenal duplicates                       # find identical assets
 arsenal sync incident-runbook --integration claude --dry-run
 arsenal sources prune --dry-run          # preview removing missing integration roots
 arsenal mcp                              # expose assets to an agent over MCP
+arsenal acp                              # serve asset tools over ACP (stdio)
+arsenal a2a                              # serve asset tools over A2A (HTTP)
 arsenal uninstall                        # remove Arsenal itself
 ```
 
@@ -89,7 +97,8 @@ On first launch Arsenal writes a commented configuration to
 [`examples/`](examples/README.md) contains usage guides with Pele-compatible
 Mermaid diagrams for single-repository and multi-repository setups, running the
 MCP server, creating a skill over MCP, and discovering skills with
-language/principle context.
+language/principle context. The protocol sections below include ACP and A2A
+transport diagrams.
 
 ## Bundled skills
 
@@ -100,7 +109,7 @@ This repository ships two embedded skills:
   workspace context (languages, principles, and changed or referenced files).
 - [`skills/skill-creator`](skills/skill-creator/SKILL.md) guides agents to
   create and maintain skills with Arsenal's MCP server tools (`list_assets`,
-  `read_asset`, `create_asset`, `write_asset`, `lint_asset`, `test_asset`,
+  `read_asset`, `create_asset`, `write_asset`, `lint_asset`,
   `list_versions`, `diff_version`, `restore_version`, `sync_asset`,
   `list_duplicates`, `export_asset`, and `import_asset`) or the CLI fallback
   (`arsenal new`, `edit`, `lint`, `sync`).
@@ -554,6 +563,11 @@ Skill routing metadata is checked too: unknown custom `languages`/`principles`,
 empty or duplicate entries, and invalid `applies_to` globs are reported as
 warnings.
 
+Agent Skills metadata is validated as well: empty `license`, `metadata`, or
+`allowed-tools`, an empty or over-500-character `compatibility`, a
+`SKILL.md` body over 500 lines, and references to missing `references/`,
+`scripts/`, or `assets/` files are reported.
+
 ## History
 
 Every Arsenal write snapshots the asset first in
@@ -612,25 +626,6 @@ arsenal import ./skills --on-conflict rename --dry-run
 
 Zip extraction rejects absolute paths, `..`, symbolic links, oversized files,
 and archives that expand beyond the configured limits.
-
-## Test telemetry
-
-`arsenal test` resolves `$ARGUMENTS`/`$VARIABLE` placeholders, appends bundled
-skill files with progressive disclosure, streams an OpenAI-compatible response,
-and records prompt/completion/total tokens, latency, and time to first token.
-Runs are stored as JSON under `~/.local/share/arsenal/runs/`.
-
-```sh
-export ARSENAL_AI_API_KEY=...
-arsenal test deploy --model anthropic/claude-sonnet-4 \
-  --message "review this diff" --arg DIFF=patch.txt
-arsenal runs deploy
-```
-
-The API key is read from `[ai].api_key_env` (default `ARSENAL_AI_API_KEY`),
-then `ARSENAL_AI_API_KEY`, `OPENROUTER_API_KEY`, or `OPENAI_API_KEY`. It is never
-written to configuration. Point `[ai].base_url` at any OpenAI-compatible
-endpoint; the default is OpenRouter.
 
 ## Sources
 
@@ -694,11 +689,11 @@ arsenal bundled [--integration ID... | --dest PATH] [--list] [--status]
                 [--force] [--json]
 arsenal setup
 arsenal instructions [--integration ID]
-arsenal test <ASSET> --message TEXT [--model ID] [--arg KEY=VALUE]...
-                [--json] [--no-stream]
-arsenal runs <ASSET> [--kind KIND] [--json]
 arsenal mcp
 arsenal mcp health [--json]
+arsenal acp
+arsenal a2a [--listen ADDR] [--public-url URL] [--token TOKEN]
+             [--max-tasks N] [--task-ttl-seconds SECONDS]
 arsenal uninstall
 arsenal sources list [--json] [--all]
 arsenal sources add <PATH> [--kind KIND]
@@ -712,6 +707,47 @@ arsenal config validate
 
 `list` prints `kind name path`; `--json` emits one object per asset with `kind`,
 `name`, `description`, `tags`, `path`, `source`, and `modified` (Unix seconds).
+
+## Protocol servers
+
+Arsenal exposes the same asset catalog over three agent protocols:
+
+- `arsenal mcp` — Model Context Protocol over stdio (tools and `file://` resources)
+- `arsenal acp` — Agent Client Protocol v1 over stdio
+- `arsenal a2a` — Agent2Agent v1 over HTTP JSON-RPC and SSE
+
+```mermaid
+flowchart LR
+    Interfaces["TUI · CLI · MCP · ACP · A2A"]
+    MCP["MCP server · stdio JSON-RPC"]
+    ACP["ACP server · stdio JSON-RPC"]
+    A2A["A2A server · HTTP JSON-RPC + SSE"]
+    Card["Agent Card · /.well-known/agent-card.json"]
+    Parser["Shared command parser · JSON command · tool_name JSON · plain-text suggest_skills"]
+    Tools["MCP tool layer · list · read · create · write · delete · lint · history · sync · export · import · install · suggest · duplicates · bundled · sources · health"]
+    Roots["Configured source roots · skills · agents · commands · rules · snippets"]
+    State["Arsenal data directory · history · trash · exports"]
+    Interfaces --> MCP
+    Interfaces --> ACP
+    Interfaces --> A2A
+    ACP --> Parser
+    A2A --> Parser
+    A2A --> Card
+    Parser --> Tools
+    MCP --> Tools
+    Tools --> Roots
+    Tools --> State
+```
+
+ACP and A2A accept the same deterministic command forms:
+
+- a structured JSON object: `{"tool":"list_assets","arguments":{"kind":"skill"}}`;
+- a tool name plus JSON arguments: `list_assets {"kind":"skill"}`;
+- any other text, which is ranked with `suggest_skills` (for example
+  `review my code`).
+
+Both adapters call the same in-process MCP tool layer, so source-root,
+path-boundary, lint, history, and trash behavior is identical to MCP.
 
 ## MCP server
 
@@ -779,8 +815,6 @@ Tools:
 | `restore_version` | Restore a snapshot (current state is trashed) |
 | `export_asset` | Export an asset as zip or directory |
 | `import_asset` | Import from a directory, Markdown file, or zip (`integration` supported) |
-| `test_asset` | Run a skill test and record metrics |
-| `list_test_runs` | Recorded test runs for an asset |
 | `list_sources` | Show configured roots, kinds, and existence (visible sources only) |
 | `server_health` | Version, protocol, source status, asset counts, bundled skill installations, warnings |
 | `install_bundled_skill` | Install or update all bundled skills into a documented integration root (`integration` required; optional `force`) |
@@ -802,7 +836,9 @@ principles?: string[], paths?: string[], changed?: bool}` and returns:
 or `none` when there are no results); `confident` is true when it is `high` or
 `medium`. Without context inputs the previous lexical ranking is preserved.
 
-`install_bundled_skill` requires `integration`, resolves that integration's
+- Tools return both text content and `structuredContent` for object results;
+  `tools/list` and `resources/list` accept opaque `cursor` pagination.
+- `install_bundled_skill` requires `integration`, resolves that integration's
 documented user skill root, and adds it to the source overlay
 (`config.sources.toml`) if it is not configured yet. It installs missing
 bundled skills and updates outdated ones there (`force` defaults to `false` and
@@ -826,14 +862,130 @@ Assets are also exposed as `file://` resources via `resources/list` and
 roots; creation and installation only target configured roots. Deletes honor
 `behavior.trash` and move to `~/.local/share/arsenal/trash` by default.
 
+## ACP server
+
+`arsenal acp` runs an [Agent Client Protocol](https://agentclientprotocol.com)
+v1 server over stdio. It exposes the same deterministic asset-management tools
+as MCP and never calls a language model. The server supports `initialize`,
+`session/new`, `session/list`, `session/prompt`, `session/cancel`, and
+`session/close`. Prompts use the shared [command forms](#protocol-servers) and
+emit `session/update` notifications for `tool_call`, `tool_call_update`,
+and `agent_message_chunk`.
+
+```mermaid
+sequenceDiagram
+    participant Client as ACP client
+    participant Server as arsenal acp
+    participant Tools as MCP tool layer
+    participant Disk as Source roots and data dir
+    Client->>Server: initialize { protocolVersion: 1 }
+    Server-->>Client: protocolVersion, agentInfo, agentCapabilities
+    Client->>Server: session/new { cwd, mcpServers }
+    Server-->>Client: result { sessionId }
+    Client->>Server: session/prompt { sessionId, prompt: [text] }
+    Note over Server: Parse JSON command, tool_name {json}, or plain text
+    Server-->>Client: session/update { update: tool_call, status: pending }
+    Server->>Tools: invoke_tool(tool, arguments)
+    Tools->>Disk: read, write, lint, sync, install, export, import
+    Disk-->>Tools: files and results
+    Tools-->>Server: JSON result
+    Server-->>Client: session/update { update: tool_call_update, status: completed }
+    Server-->>Client: session/update { update: agent_message_chunk }
+    Server-->>Client: result { stopReason: "end_turn" }
+    Client--)Server: session/cancel (notification)
+    Note over Server: Active prompt flags stop at the next tool boundary
+    Client->>Server: session/close { sessionId }
+    Server-->>Client: result {}
+```
+
+`session/new` requires an absolute `cwd`; `mcpServers` is accepted and ignored
+because Arsenal does not connect to other MCP servers. Up to 32 prompt workers
+run concurrently; excess requests receive a `-32000` error. `session/cancel`
+marks every active prompt for that session and `session/close` cancels and
+removes the session. Unsupported prompt block types and sessions missing from
+the server return JSON-RPC errors.
+
+## A2A server
+
+`arsenal a2a` runs an [Agent2Agent](https://a2a-protocol.org) v1 JSON-RPC
+server over HTTP. It binds `127.0.0.1:8787` by default and prints the listening
+URL:
+
+```sh
+export ARSENAL_A2A_TOKEN=secret
+arsenal a2a --listen 127.0.0.1:8787
+arsenal a2a --listen 0.0.0.0:8787 --public-url https://arsenal.example.com
+arsenal a2a
+```
+
+```mermaid
+sequenceDiagram
+    participant Remote as Remote A2A agent
+    participant Server as arsenal a2a
+    participant Tools as MCP tool layer
+    participant Disk as Source roots and data dir
+    Remote->>Server: GET /.well-known/agent-card.json
+    Server-->>Remote: AgentCard { supportedInterfaces, skills }
+    Note over Remote,Server: Authorization: Bearer token when --token or ARSENAL_A2A_TOKEN is set
+    Remote->>Server: POST /a2a SendMessage { message.parts }
+    Note over Server: Validate Host, Origin, Content-Type and parse command
+    Server->>Tools: invoke_tool(tool, arguments)
+    Tools->>Disk: manage assets
+    Disk-->>Tools: files and results
+    Tools-->>Server: JSON result
+    Note over Server: Persist task in data_dir/a2a/tasks.json (bounded by max-tasks and task-ttl-seconds)
+    Server-->>Remote: result { task: TASK_STATE_COMPLETED, artifacts, history }
+    Remote->>Server: POST /a2a GetTask { id }
+    Server-->>Remote: result { task }
+    Remote->>Server: POST /a2a SendStreamingMessage
+    Server-->>Remote: text/event-stream · data: { result: { task } }
+```
+
+- `GET /.well-known/agent-card.json` serves the Agent Card (with `ETag`,
+  `Cache-Control`, and `If-None-Match` support); `/.well-known/agent.json` is
+  an alias.
+- `POST /a2a` accepts A2A JSON-RPC methods `SendMessage`,
+  `SendStreamingMessage` (SSE), `GetTask`, `ListTasks`, and `CancelTask`.
+  Legacy method aliases such as `message/send` and `tasks/get` are accepted.
+- Message parts use the same [command forms](#protocol-servers): a `data` part
+  containing `{"tool":"...","arguments":{...}}`, or `text` containing either a
+  command or plain text for `suggest_skills`. Tasks complete synchronously.
+- Tasks are persisted to
+  `${XDG_DATA_HOME:-~/.local/share}/arsenal/a2a/tasks.json`. The store keeps
+  at most 500 tasks for 7 days by default; `--max-tasks` and
+  `--task-ttl-seconds 0` override those limits. `GetTask` and `ListTasks` read
+  this persistent store.
+- `GET /health` returns basic server status. `GetExtendedAgentCard` returns the
+  authenticated Agent Card and the card advertises `extendedAgentCard: true`.
+  Push notifications are not advertised: push calls return `-32003`
+  `PUSH_NOTIFICATION_NOT_SUPPORTED`. `SubscribeToTask` returns `-32004`
+  because tasks complete synchronously.
+- RPC requests must send `Content-Type: application/json` or
+  `application/a2a+json`. The HTTP server validates the `Host` header and any
+  `Origin` header against the listener/public URL, so browser-originated
+  cross-site requests are rejected.
+- Bearer authentication is required on RPC calls. Pass `--token` or
+  `ARSENAL_A2A_TOKEN`; on a loopback listener with neither set, Arsenal
+  generates a token and prints it to stderr. The Agent Card stays public and
+  advertises `bearerAuth`. Non-loopback listeners require an explicit token,
+  and an unspecified listen address requires `--public-url`.
+- Writes go through the same MCP tool boundaries and configured source roots.
+  Binding to a non-loopback address should sit behind TLS or a trusted reverse
+  proxy.
+- MCP, ACP, and A2A write one structured JSON log line per request to stderr
+  (`ts`, `component`, `method`, `status`, `duration_ms`); stdout remains
+  protocol-only. On Unix, `SIGINT`/`SIGTERM` stop `arsenal a2a` gracefully and
+  join active connections.
+
 ## Configuration
 
 Resolution order:
 
 1. `--config PATH`
 2. `$ARSENAL_CONFIG`
-3. `$XDG_CONFIG_HOME/arsenal/config.toml`
-4. `~/.config/arsenal/config.toml`
+3. `.arsenal.toml` in the current directory or nearest ancestor
+4. `$XDG_CONFIG_HOME/arsenal/config.toml`
+5. `~/.config/arsenal/config.toml`
 
 The file is created on first use. `arsenal config init --force` rewrites it.
 
@@ -853,7 +1005,7 @@ content = false              # search bodies by default
 scan_depth = 4
 confirm_delete = true
 trash = true                 # move deletes to the trash directory
-show_missing_sources = false # hide missing labeled integration roots in Sources, pickers, sources list, and MCP
+show_missing_sources = false # hide missing labeled integration roots in Sources, pickers, sources list, and protocol servers
 
 [lint]
 max_name = 64
@@ -866,16 +1018,6 @@ enabled = true
 max_versions = 50
 max_age_days = 180
 max_file_bytes = 26214400
-
-[ai]
-base_url = "https://openrouter.ai/api/v1"
-model = "anthropic/claude-sonnet-4"
-api_key_env = "ARSENAL_AI_API_KEY"
-timeout_seconds = 120
-# max_tokens = 4096
-# temperature = 0.2
-resource_inline_threshold = 100
-preview_lines = 20
 
 [theme]
 preset = "dark"              # dark | light | mono
@@ -917,7 +1059,10 @@ cases (languages, principles, paths, changed files, fallback, and no-context
 compatibility) to expected skills and confidence labels. See
 [`docs/real-project-routing-validation.md`](docs/real-project-routing-validation.md)
 for MCP and TUI validation in real C#, JS/Node, TypeScript, and Rust projects,
-with Pele-compatible Mermaid diagrams.
+with Pele-compatible Mermaid diagrams. `tests/real_scenarios.rs` exercises CLI,
+MCP, ACP, and A2A end to end against the compiled binary and real files;
+`tests/tui_scenarios.rs` drives the TUI through a PTY for interactive search,
+sources, help, preview, create, and delete flows.
 
 The repository has two CI workflows:
 

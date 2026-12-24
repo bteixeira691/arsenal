@@ -260,15 +260,11 @@ fn normalize_context_path(cwd: &Path, path: &Path) -> PathBuf {
     if let Ok(stripped) = absolute.strip_prefix(&base) {
         return stripped.to_path_buf();
     }
-    if let Ok(canonical_cwd) = std::fs::canonicalize(&base) {
-        if let Ok(stripped) = absolute.strip_prefix(&canonical_cwd) {
-            return stripped.to_path_buf();
-        }
-        if let Ok(canonical_abs) = std::fs::canonicalize(&absolute)
-            && let Ok(stripped) = canonical_abs.strip_prefix(&canonical_cwd)
-        {
-            return stripped.to_path_buf();
-        }
+    if let Some(canonical_cwd) = crate::config::canonicalize_lenient(&base)
+        && let Some(canonical_abs) = crate::config::canonicalize_lenient(&absolute)
+        && let Ok(stripped) = canonical_abs.strip_prefix(&canonical_cwd)
+    {
+        return stripped.to_path_buf();
     }
     absolute
 }

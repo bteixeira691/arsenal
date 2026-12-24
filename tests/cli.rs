@@ -117,6 +117,14 @@ impl Sandbox {
         cmd.env_remove("ARSENAL_CONFIG");
         cmd.env_remove("VISUAL");
         cmd.env_remove("EDITOR");
+        #[cfg(target_os = "macos")]
+        cmd.arg("-q")
+            .arg("-e")
+            .arg("/dev/null")
+            .arg("sh")
+            .arg("-c")
+            .arg(inner);
+        #[cfg(not(target_os = "macos"))]
         cmd.arg("-q")
             .arg("-e")
             .arg("-c")
@@ -126,12 +134,12 @@ impl Sandbox {
         cmd.stdout(Stdio::piped());
         cmd.stderr(Stdio::piped());
         let mut child = cmd.spawn().expect("spawn pty via script");
-        child
-            .stdin
-            .take()
-            .expect("piped stdin")
-            .write_all(input.as_bytes())
-            .expect("write pty input");
+        let mut stdin = child.stdin.take().expect("piped stdin");
+        stdin.write_all(input.as_bytes()).expect("write pty input");
+        stdin.flush().expect("flush pty input");
+        #[cfg(target_os = "macos")]
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        drop(stdin);
         child.wait_with_output().expect("wait for pty command")
     }
 }

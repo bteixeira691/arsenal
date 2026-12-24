@@ -1,6 +1,7 @@
 //! Arsenal — a terminal UI for agent skills, agents, commands, and rules.
 
-mod ai;
+mod a2a;
+mod acp;
 mod app;
 mod asset;
 mod bundled;
@@ -13,8 +14,7 @@ mod integrations;
 mod keys;
 mod lint;
 mod mcp;
-mod prompt;
-mod runs;
+mod protocol;
 mod search;
 mod suggest;
 mod sync;
@@ -25,7 +25,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use base64::Engine;
@@ -107,10 +107,30 @@ enum Command {
         #[arg(long)]
         force: bool,
     },
-    /// Serve assets to an AI agent over the Model Context Protocol (stdio)
+    /// Serve assets to an agent over the Model Context Protocol (stdio)
     Mcp {
         #[command(subcommand)]
         action: Option<McpAction>,
+    },
+    /// Serve assets to an ACP client over stdio (Agent Client Protocol v1)
+    Acp,
+    /// Serve assets to remote agents over HTTP (Agent2Agent v1 JSON-RPC)
+    A2a {
+        /// Address to bind (default: 127.0.0.1:8787)
+        #[arg(long, value_name = "ADDR", default_value = "127.0.0.1:8787")]
+        listen: String,
+        /// Public base URL advertised in the Agent Card
+        #[arg(long, value_name = "URL")]
+        public_url: Option<String>,
+        /// Bearer token required for RPC calls (default: ARSENAL_A2A_TOKEN)
+        #[arg(long, value_name = "TOKEN")]
+        token: Option<String>,
+        /// Maximum tasks retained in the A2A task store
+        #[arg(long, value_name = "N", default_value_t = 500)]
+        max_tasks: usize,
+        /// Drop A2A tasks older than this many seconds (0 keeps them)
+        #[arg(long, value_name = "SECONDS", default_value_t = 604800)]
+        task_ttl_seconds: u64,
     },
     /// Remove an installed asset (moves it to trash by default)
     Remove {
@@ -213,40 +233,6 @@ enum Command {
         #[arg(long)]
         allow_invalid: bool,
         /// Emit JSON
-        #[arg(long)]
-        json: bool,
-    },
-    /// Run a skill against an OpenAI-compatible model and record telemetry
-    Test {
-        /// Asset name or path
-        asset: String,
-        /// Restrict to one kind
-        #[arg(long, value_name = "KIND")]
-        kind: Option<String>,
-        /// Model identifier (default: [ai].model)
-        #[arg(long)]
-        model: Option<String>,
-        /// User message for the test
-        #[arg(long)]
-        message: String,
-        /// Placeholder value, e.g. --arg ARGUMENTS=tests
-        #[arg(long = "arg", value_name = "KEY=VALUE")]
-        args: Vec<String>,
-        /// Emit one JSON object instead of text
-        #[arg(long)]
-        json: bool,
-        /// Do not print streamed chunks
-        #[arg(long)]
-        no_stream: bool,
-    },
-    /// List recorded test runs for an asset
-    Runs {
-        /// Asset name or path
-        asset: String,
-        /// Restrict to one kind
-        #[arg(long, value_name = "KIND")]
-        kind: Option<String>,
-        /// Emit JSON lines
         #[arg(long)]
         json: bool,
     },
@@ -721,37 +707,6 @@ fn run(cli: Cli) -> Result<()> {
                 json,
             )
         }
-        Some(Command::Test {
-            asset,
-            kind,
-            model,
-            message,
-            args,
-            json,
-            no_stream,
-        }) => {
-            let (cfg, warnings) = load_config(&config_path, &cli.roots)?;
-            for warning in warnings {
-                eprintln!("warning: {warning}");
-            }
-            test_command(
-                &cfg,
-                &asset,
-                parse_kind(kind)?,
-                model.as_deref(),
-                &message,
-                &args,
-                json,
-                no_stream,
-            )
-        }
-        Some(Command::Runs { asset, kind, json }) => {
-            let (cfg, warnings) = load_config(&config_path, &cli.roots)?;
-            for warning in warnings {
-                eprintln!("warning: {warning}");
-            }
-            runs_command(&cfg, &asset, parse_kind(kind)?, json)
-        }
         Some(Command::Mcp { action }) => {
             let (cfg, warnings) = load_config(&config_path, &cli.roots)?;
             for warning in warnings {
@@ -766,6 +721,38 @@ fn run(cli: Cli) -> Result<()> {
                 }
                 None => mcp::serve(cfg, config_path),
             }
+        }
+        Some(Command::Acp) => {
+            let (cfg, warnings) = load_config(&config_path, &cli.roots)?;
+            for warning in warnings {
+                eprintln!("warning: {warning}");
+            }
+            acp::serve(cfg, config_path)
+        }
+        Some(Command::A2a {
+            listen,
+            public_url,
+            token,
+            max_tasks,
+            task_ttl_seconds,
+        }) => {
+            let (cfg, warnings) = load_config(&config_path, &cli.roots)?;
+            for warning in warnings {
+                eprintln!("warning: {warning}");
+            }
+            let token = token
+                .or_else(|| std::env::var("ARSENAL_A2A_TOKEN").ok())
+                .map(|value| value.trim().to_string())
+                .filter(|value| !value.is_empty());
+            a2a::serve(
+                cfg,
+                config_path,
+                &listen,
+                public_url.as_deref(),
+                token,
+                max_tasks,
+                task_ttl_seconds,
+            )
         }
         Some(Command::Bundled {
             list,
@@ -1342,10 +1329,6 @@ fn history_root() -> PathBuf {
     config::data_dir().join("history")
 }
 
-fn runs_root() -> PathBuf {
-    config::data_dir().join("runs")
-}
-
 fn trash_root() -> PathBuf {
     config::data_dir().join("trash")
 }
@@ -1660,185 +1643,6 @@ fn import_command(
     }
     if report.failed > 0 {
         std::process::exit(1);
-    }
-    Ok(())
-}
-
-fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_millis() as u64)
-        .unwrap_or(0)
-}
-
-fn parse_args(values: &[String]) -> Result<BTreeMap<String, String>> {
-    let mut args = BTreeMap::new();
-    for value in values {
-        let (key, value) = value
-            .split_once('=')
-            .ok_or_else(|| anyhow::anyhow!("expected KEY=VALUE, got `{value}`"))?;
-        let key = key.trim().trim_start_matches('$').to_ascii_uppercase();
-        if key.is_empty() {
-            anyhow::bail!("placeholder name is empty in `{value}`");
-        }
-        args.insert(key, value.to_string());
-    }
-    Ok(args)
-}
-
-fn format_ms(value: Option<u64>) -> String {
-    match value {
-        Some(value) => format!("{:.1}s", value as f64 / 1000.0),
-        None => "—".into(),
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn test_command(
-    cfg: &Config,
-    query: &str,
-    kind: Option<Kind>,
-    model: Option<&str>,
-    message: &str,
-    arg_values: &[String],
-    json: bool,
-    no_stream: bool,
-) -> Result<()> {
-    let asset = resolve_asset(cfg, query, kind)?;
-    let model = model.unwrap_or(&cfg.ai.model).trim().to_string();
-    if model.is_empty() {
-        anyhow::bail!("model is empty; pass --model or set [ai].model");
-    }
-    let args = parse_args(arg_values)?;
-    let prompt = prompt::build(&asset, &args, &cfg.ai)?;
-    let prompt_hash = prompt::prompt_hash(&prompt.system);
-    let started = Instant::now();
-
-    let result = ai::run(&asset, &cfg.ai, &model, &args, message, &mut |chunk| {
-        if !json && !no_stream {
-            print!("{chunk}");
-            let _ = io::stdout().flush();
-        }
-    });
-
-    match result {
-        Ok(outcome) => {
-            let record = runs::RunRecord {
-                at: now_ms(),
-                kind: asset.kind,
-                name: asset.name.clone(),
-                asset_path: asset.path.display().to_string(),
-                model: model.clone(),
-                prompt_hash,
-                prompt_bytes: outcome.prompt.len(),
-                args: args.clone(),
-                user_message: message.to_string(),
-                response: outcome.completion.text.clone(),
-                prompt_tokens: outcome.completion.usage.prompt_tokens,
-                completion_tokens: outcome.completion.usage.completion_tokens,
-                total_tokens: outcome.completion.usage.total_tokens,
-                latency_ms: outcome.completion.latency_ms,
-                ttft_ms: outcome.completion.ttft_ms,
-                status: "completed".into(),
-                error: None,
-            };
-            let path = runs::record(&runs_root(), &asset, record.clone())?;
-            if json {
-                println!(
-                    "{}",
-                    serde_json::to_string(&serde_json::json!({
-                        "run": record,
-                        "path": path.display().to_string(),
-                        "inlined_files": outcome.stats.inlined,
-                        "summarized_files": outcome.stats.summarized,
-                        "placeholders": outcome.stats.placeholders,
-                    }))?
-                );
-            } else {
-                if !no_stream {
-                    println!();
-                }
-                println!(
-                    "model: {}  prompt: {} bytes  placeholders: {}",
-                    model,
-                    outcome.prompt.len(),
-                    if outcome.stats.placeholders.is_empty() {
-                        "none".into()
-                    } else {
-                        outcome.stats.placeholders.join(", ")
-                    }
-                );
-                println!(
-                    "tokens: prompt {}  completion {}  total {}",
-                    outcome.completion.usage.prompt_tokens.unwrap_or(0),
-                    outcome.completion.usage.completion_tokens.unwrap_or(0),
-                    outcome.completion.usage.total_tokens.unwrap_or(0)
-                );
-                println!(
-                    "latency: {}  ttft: {}  files: {} inlined, {} summarized",
-                    format_ms(Some(outcome.completion.latency_ms)),
-                    format_ms(outcome.completion.ttft_ms),
-                    outcome.stats.inlined,
-                    outcome.stats.summarized
-                );
-                println!("recorded: {}", path.display());
-            }
-            Ok(())
-        }
-        Err(error) => {
-            let record = runs::RunRecord {
-                at: now_ms(),
-                kind: asset.kind,
-                name: asset.name.clone(),
-                asset_path: asset.path.display().to_string(),
-                model,
-                prompt_hash,
-                prompt_bytes: prompt.system.len(),
-                args,
-                user_message: message.to_string(),
-                response: String::new(),
-                prompt_tokens: None,
-                completion_tokens: None,
-                total_tokens: None,
-                latency_ms: started.elapsed().as_millis() as u64,
-                ttft_ms: None,
-                status: "error".into(),
-                error: Some(format!("{error:#}")),
-            };
-            let _ = runs::record(&runs_root(), &asset, record);
-            Err(error)
-        }
-    }
-}
-
-fn runs_command(cfg: &Config, query: &str, kind: Option<Kind>, json: bool) -> Result<()> {
-    let asset = resolve_asset(cfg, query, kind)?;
-    let records = runs::list(&runs_root(), &asset)?;
-    if json {
-        for record in &records {
-            println!("{}", serde_json::to_string(record)?);
-        }
-        return Ok(());
-    }
-    if records.is_empty() {
-        println!("no test runs for {}", asset.path.display());
-        return Ok(());
-    }
-    for record in &records {
-        println!(
-            "{:<20} {:<28} {:<10} {:>8} {:>9} {:>8}",
-            history::format_at(record.at / 1000),
-            record.model,
-            record.status,
-            record
-                .total_tokens
-                .map_or("—".to_string(), |tokens| tokens.to_string()),
-            format_ms(Some(record.latency_ms)),
-            format_ms(record.ttft_ms)
-        );
-        if let Some(error) = &record.error {
-            println!("  error: {error}");
-        }
     }
     Ok(())
 }

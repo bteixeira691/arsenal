@@ -1,7 +1,8 @@
 # Arsenal examples
 
 Practical usage patterns for running Arsenal against skills repositories and
-exposing them to coding agents through the CLI, TUI, and MCP server.
+exposing them to coding agents through the CLI, TUI, and MCP server. ACP and
+A2A command examples live in the main [README](../README.md#acp-server).
 
 Diagrams use Mermaid syntax compatible with [Pele](https://pele.run/) (Pele
 renders Mermaid diagrams with its own layout engine).
@@ -13,7 +14,7 @@ renders Mermaid diagrams with its own layout engine).
 | [Single repository](single-repo.md) | Point Arsenal at one skills repository with `--root` or a repo-local config |
 | [Multiple repositories](multi-repo.md) | Combine several skill sources, inspect duplicates, and sync |
 | [MCP server](mcp-server.md) | Register `arsenal mcp` with an agent and pin sources |
-| [Create a skill over MCP](mcp-create-skill.md) | Author, lint, test, and maintain skills with MCP tools |
+| [Create a skill over MCP](mcp-create-skill.md) | Author, lint, and maintain skills with MCP tools |
 | [Discover skills over MCP](mcp-discovery.md) | Route a prompt with language/principle context and confidence |
 
 Related: [real-project routing validation](../docs/real-project-routing-validation.md)

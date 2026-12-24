@@ -28,10 +28,7 @@ flowchart TD
   Create --> Lint["lint_asset: validate frontmatter, body, metadata, globs"]
   Lint -->|"errors or avoidable warnings"| Edit["write_asset: replace complete Markdown"]
   Edit --> Lint
-  Lint -->|"clean"| Test{"Need behavioral evidence?"}
-  Test -->|"yes"| Run["test_asset: optional model run and telemetry"]
-  Test -->|"no"| Share["sync_asset / export_asset as needed"]
-  Run --> Share
+  Lint -->|"clean"| Share["sync_asset / export_asset as needed"]
   Share --> Done["Report path and lint result"]
 ```
 
@@ -133,8 +130,6 @@ flowchart TD
    Read the latest content first; do not rewrite from memory.
 
 7. **Optional operations.**
-   - `test_asset` with a representative `message` checks behavior and records
-     token/latency metrics.
    - `sync_asset` copies to other configured roots with conflict handling.
    - `list_duplicates` checks identical copies.
    - `list_versions`, `diff_version`, `restore_version` manage snapshots.

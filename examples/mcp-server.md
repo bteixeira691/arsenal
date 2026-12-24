@@ -88,7 +88,6 @@ sequenceDiagram
 | `create_asset` | Create a new asset in a configured source root |
 | `write_asset` | Replace an existing asset's Markdown |
 | `lint_asset` | Validate frontmatter, body, metadata, and lint limits |
-| `test_asset` / `list_test_runs` | Optionally run a model test and inspect telemetry |
 | `list_versions` / `diff_version` / `restore_version` | Inspect or restore snapshots |
 | `sync_asset` | Copy an asset to other configured roots |
 | `list_duplicates` | Find identical assets before creating another copy |

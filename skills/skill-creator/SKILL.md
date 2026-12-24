@@ -5,8 +5,8 @@ description: >
   agent through inspecting existing assets, designing the name, description,
   triggers, and optional routing metadata, creating the skill with
   create_asset, iterating with read_asset and write_asset, validating with
-  lint_asset until clean, optionally testing with test_asset, and managing
-  snapshots, sync, duplicates, and export or import through Arsenal MCP
+  lint_asset until clean, and managing snapshots, sync, duplicates, and
+  export or import through Arsenal MCP
   tools. Triggers: create skill, new skill, author skill, write a skill, edit
   skill, improve skill, maintain skill, skill frontmatter, skill routing
   metadata, skill creator, skill authoring.
@@ -66,11 +66,7 @@ the work.
    brackets) and resolve warnings where reasonable (missing or duplicate
    tags, unknown languages or principles, invalid globs, short body). Repeat
    until the report is clean. A skill that has not been linted is not done.
-6. **Optionally test.** When a model is configured and behavioral evidence
-   helps, call `test_asset` with the skill and a representative `message`
-   (plus `arguments` for `$PLACEHOLDER` values) to inspect the response and
-   recorded token, latency, and time-to-first-token metrics.
-7. **Maintain and share.** As needed:
+6. **Maintain and share.** As needed:
    - `list_versions` shows snapshots, `diff_version` compares a snapshot with
      the working tree or another snapshot, and `restore_version` restores an
      older snapshot;

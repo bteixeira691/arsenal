@@ -1,0 +1,16 @@
+**Arsenal 0.8.0 Wiki**
+
+- [Home](Home)
+- [Installation](Installation)
+- [Configuration](Configuration)
+- [Assets and Skills](Assets-and-Skills)
+- [TUI Guide](TUI-Guide)
+- [CLI Reference](CLI-Reference)
+- [MCP Server](MCP-Server)
+- [ACP Server](ACP-Server)
+- [A2A Server](A2A-Server)
+- [Integrations and Storage](Integrations-and-Storage)
+- [Bundled Skills](Bundled-Skills)
+- [Development and Testing](Development-and-Testing)
+- [Troubleshooting](Troubleshooting)
+- [Release Notes](Release-Notes)

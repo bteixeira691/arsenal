@@ -23,7 +23,6 @@ pub struct Config {
     pub behavior: Behavior,
     pub lint: LintCfg,
     pub history: HistoryCfg,
-    pub ai: AiCfg,
     pub theme: ThemeSpec,
     pub keys: BTreeMap<String, String>,
     pub sources: Vec<Source>,
@@ -38,7 +37,6 @@ impl Default for Config {
             behavior: Behavior::default(),
             lint: LintCfg::default(),
             history: HistoryCfg::default(),
-            ai: AiCfg::default(),
             theme: ThemeSpec::default(),
             keys: crate::keys::default_map(),
             sources: default_sources(),
@@ -85,21 +83,6 @@ impl Config {
         self.history.max_versions = self.history.max_versions.clamp(1, 1_000);
         self.history.max_age_days = self.history.max_age_days.min(36_500);
         self.history.max_file_bytes = self.history.max_file_bytes.max(1024);
-        self.ai.timeout_seconds = self.ai.timeout_seconds.clamp(1, 600);
-        self.ai.resource_inline_threshold = self.ai.resource_inline_threshold.clamp(10, 10_000);
-        self.ai.preview_lines = self.ai.preview_lines.clamp(1, 500);
-        self.ai.base_url = self.ai.base_url.trim().trim_end_matches('/').to_string();
-        if self.ai.base_url.is_empty() {
-            self.ai.base_url = AiCfg::default().base_url;
-        }
-        self.ai.model = self.ai.model.trim().to_string();
-        if self.ai.model.is_empty() {
-            self.ai.model = AiCfg::default().model;
-        }
-        self.ai.api_key_env = self.ai.api_key_env.trim().to_string();
-        if self.ai.api_key_env.is_empty() {
-            self.ai.api_key_env = AiCfg::default().api_key_env;
-        }
 
         self.theme.preset = self.theme.preset.trim().to_ascii_lowercase();
         if !["dark", "light", "mono"].contains(&self.theme.preset.as_str()) {
@@ -501,39 +484,6 @@ impl Default for HistoryCfg {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(default)]
-pub struct AiCfg {
-    /// OpenAI-compatible API root, without `/chat/completions`.
-    pub base_url: String,
-    /// Default model identifier.
-    pub model: String,
-    /// Environment variable holding the API key.
-    pub api_key_env: String,
-    pub timeout_seconds: u64,
-    pub max_tokens: Option<u32>,
-    pub temperature: Option<f32>,
-    /// Inline reference files up to this many lines.
-    pub resource_inline_threshold: usize,
-    /// Preview lines for larger unreferenced reference files.
-    pub preview_lines: usize,
-}
-
-impl Default for AiCfg {
-    fn default() -> Self {
-        AiCfg {
-            base_url: "https://openrouter.ai/api/v1".into(),
-            model: "anthropic/claude-sonnet-4".into(),
-            api_key_env: "ARSENAL_AI_API_KEY".into(),
-            timeout_seconds: 120,
-            max_tokens: None,
-            temperature: None,
-            resource_inline_threshold: 100,
-            preview_lines: 20,
-        }
-    }
-}
-
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Source {
     pub kind: Kind,
@@ -620,7 +570,23 @@ pub fn config_path(explicit: Option<&Path>) -> PathBuf {
     {
         return PathBuf::from(value);
     }
+    if let Ok(cwd) = env::current_dir()
+        && let Some(path) = find_repo_config_in(&cwd)
+    {
+        return path;
+    }
     config_dir().join("config.toml")
+}
+
+fn find_repo_config_in(start: &Path) -> Option<PathBuf> {
+    let mut dir = start;
+    loop {
+        let candidate = dir.join(".arsenal.toml");
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+        dir = dir.parent()?;
+    }
 }
 
 pub fn load(path: &Path) -> Result<(Config, Vec<String>)> {
@@ -941,6 +907,29 @@ fn comparable_path(input: &str) -> PathBuf {
     normalize_path(&absolute)
 }
 
+/// Resolve a path to an absolute canonical path when possible, preserving
+/// missing trailing components beneath the longest existing ancestor.
+pub fn canonicalize_lenient(path: &Path) -> Option<PathBuf> {
+    if let Ok(canonical) = fs::canonicalize(path) {
+        return Some(canonical);
+    }
+    let absolute = std::path::absolute(path).ok()?;
+    let mut existing = absolute.as_path();
+    let mut suffix: Vec<std::ffi::OsString> = Vec::new();
+    loop {
+        if existing.exists() {
+            let mut resolved = fs::canonicalize(existing).ok()?;
+            for part in suffix.into_iter().rev() {
+                resolved.push(part);
+            }
+            return Some(resolved);
+        }
+        let name = existing.file_name()?.to_os_string();
+        suffix.push(name);
+        existing = existing.parent()?;
+    }
+}
+
 fn normalize_path(path: &Path) -> PathBuf {
     use std::path::Component;
     let mut out = PathBuf::new();
@@ -999,7 +988,7 @@ pub const CONFIG_HEADER: &str = "\
 #       Extra folders added with `arsenal sources add` or the TUI's A key live in
 #       config.sources.toml next to this file; this file is never rewritten by them.
 #       Set `behavior.show_missing_sources = true` to show missing integration
-#       roots in the TUI Sources tab.
+#       roots in the TUI Sources tab and protocol servers.
 #
 # Built-in presets: dark, light, mono.
 #
@@ -1099,6 +1088,18 @@ pub fn literal_path(input: &str) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repo_local_config_is_found_in_ancestors() {
+        let directory = tempfile::tempdir().unwrap();
+        let nested = directory.path().join("a/b/c");
+        fs::create_dir_all(&nested).unwrap();
+        let config = directory.path().join(".arsenal.toml");
+        fs::write(&config, "[behavior]\nscan_depth = 2\n").unwrap();
+        assert_eq!(find_repo_config_in(&nested), Some(config));
+        let other = tempfile::tempdir().unwrap();
+        assert_eq!(find_repo_config_in(other.path()), None);
+    }
 
     #[test]
     fn literal_paths_do_not_expand_environment_variables() {

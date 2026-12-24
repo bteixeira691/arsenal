@@ -534,10 +534,12 @@ fn source_list(f: &mut Frame, area: Rect, app: &mut App, theme: &ResolvedTheme) 
             if row.assets == 1 { "" } else { "s" }
         );
         let meta = format!("{} · {} · {}", row.kind.as_str(), status, assets);
+        let label = row.label.as_ref().map(|label| format!("  [{label}]"));
+        let label_width = label.as_ref().map_or(0, |label| label.width());
         let path_budget = width
-            .saturating_sub(badge.width() + meta.width() + 3)
+            .saturating_sub(badge.width() + meta.width() + label_width + 3)
             .max(8);
-        let path = truncate_width(&row.path, path_budget);
+        let path = truncate_path_width(&row.path, path_budget);
         let mut spans = vec![
             Span::styled(
                 badge,
@@ -555,11 +557,8 @@ fn source_list(f: &mut Frame, area: Rect, app: &mut App, theme: &ResolvedTheme) 
                 Style::new().fg(if row.exists { theme.muted } else { theme.error }),
             ),
         ];
-        if let Some(label) = &row.label {
-            spans.push(Span::styled(
-                format!("  [{label}]"),
-                Style::new().fg(theme.accent),
-            ));
+        if let Some(label) = label {
+            spans.push(Span::styled(label, Style::new().fg(theme.accent)));
         }
         let mut item = ListItem::new(Line::from(spans));
         if selected {
@@ -2456,6 +2455,26 @@ fn truncate_width(text: &str, max: usize) -> String {
     }
     out.push('…');
     out
+}
+
+fn truncate_path_width(text: &str, max: usize) -> String {
+    if max == 0 {
+        return String::new();
+    }
+    if text.width() <= max {
+        return text.to_string();
+    }
+    let mut width = 1;
+    let mut start = text.len();
+    for (index, ch) in text.char_indices().rev() {
+        let ch_width = ch.width().unwrap_or(0);
+        if width + ch_width > max {
+            break;
+        }
+        width += ch_width;
+        start = index;
+    }
+    format!("…{}", &text[start..])
 }
 
 fn compact_path(path: &std::path::Path) -> String {

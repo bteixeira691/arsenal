@@ -67,11 +67,9 @@ fn now_secs() -> u64 {
 }
 
 fn target(path: &Path, bundle: bool) -> Result<Target> {
-    let absolute = if path.exists() {
-        fs::canonicalize(path).with_context(|| format!("resolving {}", path.display()))?
-    } else {
-        std::path::absolute(path).with_context(|| format!("resolving {}", path.display()))?
-    };
+    let absolute = crate::config::canonicalize_lenient(path)
+        .or_else(|| std::path::absolute(path).ok())
+        .with_context(|| format!("resolving {}", path.display()))?;
     let base = if bundle {
         if absolute.is_dir() {
             absolute.clone()

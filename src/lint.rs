@@ -239,6 +239,7 @@ pub fn lint(asset: &Asset, cfg: &LintCfg) -> Report {
     validate_principles(&asset.fields, &mut diagnostics);
     validate_tasks(&asset.fields, &mut diagnostics);
     validate_globs(&asset.fields, &mut diagnostics);
+    validate_skill_spec(asset, &mut diagnostics);
 
     Report {
         diagnostics,
@@ -254,6 +255,69 @@ fn split_terms(value: &str) -> Vec<&str> {
         .map(str::trim)
         .filter(|term| !term.is_empty())
         .collect()
+}
+
+fn validate_skill_spec(asset: &Asset, diagnostics: &mut Vec<Diagnostic>) {
+    if asset.kind != Kind::Skill {
+        return;
+    }
+    for field in ["license", "metadata", "allowed-tools"] {
+        if let Some(value) = asset.fields.get(field)
+            && value.trim().is_empty()
+        {
+            diagnostics.push(Diagnostic::warning(
+                field,
+                format!("{field} is present but empty"),
+            ));
+        }
+    }
+    if let Some(value) = asset.fields.get("compatibility") {
+        let value = value.trim();
+        if value.is_empty() {
+            diagnostics.push(Diagnostic::warning(
+                "compatibility",
+                "compatibility is present but empty",
+            ));
+        } else if value.chars().count() > 500 {
+            diagnostics.push(Diagnostic::error(
+                "compatibility",
+                format!(
+                    "compatibility is {} characters; the limit is 500",
+                    value.chars().count()
+                ),
+            ));
+        }
+    }
+    let lines = asset.body.lines().count();
+    if lines > 500 {
+        diagnostics.push(Diagnostic::warning(
+            "body",
+            format!(
+                "SKILL.md body is {lines} lines; keep it under 500 lines and move detail to references/"
+            ),
+        ));
+    }
+    if !asset.is_bundle() {
+        return;
+    }
+    let Some(directory) = asset.path.parent() else {
+        return;
+    };
+    let reference = Regex::new(r"(?:references|scripts|assets)/[A-Za-z0-9._/-]+")
+        .expect("static reference regex");
+    let mut seen = HashSet::new();
+    for found in reference.find_iter(&asset.body).map(|found| found.as_str()) {
+        let path = found.trim_end_matches(['.', ',', ';', ':', ')', ']', '`']);
+        if path.is_empty() || !seen.insert(path.to_string()) {
+            continue;
+        }
+        if !directory.join(path).exists() {
+            diagnostics.push(Diagnostic::warning(
+                "body",
+                format!("referenced file `{path}` does not exist"),
+            ));
+        }
+    }
 }
 
 fn validate_languages(
@@ -608,6 +672,75 @@ mod tests {
                 .diagnostics
                 .iter()
                 .any(|d| d.field == "tasks" && d.message == "duplicate task `review`")
+        );
+    }
+
+    #[test]
+    fn skill_spec_optional_fields_validate() {
+        let mut asset = routed_skill();
+        asset.fields.insert("license".into(), "MIT".into());
+        asset.fields.insert("compatibility".into(), "x".repeat(501));
+        asset.fields.insert("allowed-tools".into(), "  ".into());
+        asset.fields.insert("metadata".into(), "".into());
+        let report = lint(&asset, &LintCfg::default());
+        assert!(
+            report
+                .diagnostics
+                .iter()
+                .any(|d| d.field == "compatibility" && d.severity == Severity::Error)
+        );
+        assert!(
+            report
+                .diagnostics
+                .iter()
+                .any(|d| d.field == "allowed-tools" && d.severity == Severity::Warning)
+        );
+        assert!(
+            report
+                .diagnostics
+                .iter()
+                .any(|d| d.field == "metadata" && d.severity == Severity::Warning)
+        );
+    }
+
+    #[test]
+    fn skill_progressive_disclosure_and_references_warn() {
+        let directory = tempfile::tempdir().unwrap();
+        let skill_dir = directory.path().join("demo");
+        std::fs::create_dir_all(skill_dir.join("references")).unwrap();
+        std::fs::write(skill_dir.join("references/present.md"), "present").unwrap();
+        let mut body = String::from("# Demo\n\n");
+        for index in 0..501 {
+            body.push_str(&format!("line {index}\n"));
+        }
+        body.push_str("See references/present.md and references/missing.md.\n");
+        let path = skill_dir.join("SKILL.md");
+        std::fs::write(
+            &path,
+            format!(
+                "---\nname: demo\ndescription: Use when testing skill lint\ntags: demo\n---\n\n{body}"
+            ),
+        )
+        .unwrap();
+        let asset = Asset::load(&path, Kind::Skill, &directory.path().to_string_lossy()).unwrap();
+        let report = lint(&asset, &LintCfg::default());
+        assert!(
+            report
+                .diagnostics
+                .iter()
+                .any(|d| d.field == "body" && d.message.contains("500 lines"))
+        );
+        assert!(
+            report
+                .diagnostics
+                .iter()
+                .any(|d| d.message.contains("references/missing.md"))
+        );
+        assert!(
+            !report
+                .diagnostics
+                .iter()
+                .any(|d| d.message.contains("references/present.md"))
         );
     }
 

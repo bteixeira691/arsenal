@@ -54,7 +54,8 @@ kind = "skill"
 path = "/absolute/path/to/skills-repo/skills"
 ```
 
-Then select it with `--config` or `ARSENAL_CONFIG`:
+Arsenal discovers `.arsenal.toml` in the current directory or nearest ancestor.
+You can also select it explicitly with `--config` or `ARSENAL_CONFIG`:
 
 ```sh
 export ARSENAL_CONFIG="$SKILLS_REPO/.arsenal.toml"
