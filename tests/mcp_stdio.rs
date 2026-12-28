@@ -131,7 +131,7 @@ fn mcp_stdio_round_trip() {
     assert_eq!(mcp.request(2, "ping", json!({}))["result"], json!({}));
 
     let tools = mcp.request(3, "tools/list", json!({}));
-    assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 18);
+    assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 19);
 
     let created = mcp.tool(
         4,
@@ -230,6 +230,60 @@ fn mcp_stdio_round_trip() {
 
     let output = mcp.close();
     assert!(output.status.success(), "{output:?}");
+}
+
+#[test]
+fn rename_asset_moves_skill_and_preserves_history() {
+    let directory = tempfile::tempdir().unwrap();
+    let skills = directory.path().join("skills");
+    fs::create_dir_all(&skills).unwrap();
+    let mut mcp = Mcp::start(&directory.path().join("config.toml"), &skills);
+    mcp.request(
+        1,
+        "initialize",
+        json!({
+            "protocolVersion": "2025-11-25",
+            "capabilities": {},
+            "clientInfo": { "name": "arsenal-test", "version": "1.0.0" }
+        }),
+    );
+
+    let created = mcp.tool(
+        2,
+        "create_asset",
+        json!({ "kind": "skill", "name": "Deploy", "description": "Deploy services" }),
+    );
+    let old_path = created["path"].as_str().unwrap().to_string();
+    let updated = "---\nname: deploy\ndescription: Updated\n---\n\n# Updated\n";
+    mcp.tool(
+        3,
+        "write_asset",
+        json!({ "path": old_path, "content": updated }),
+    );
+
+    let renamed = mcp.tool(
+        4,
+        "rename_asset",
+        json!({ "path": old_path, "new_name": "Deploy V2" }),
+    );
+    assert_eq!(renamed["renamed"], json!(true));
+    assert_eq!(renamed["name"], json!("deploy-v2"));
+    let new_path = renamed["path"].as_str().unwrap();
+    assert!(Path::new(new_path).is_file());
+    assert!(!Path::new(&old_path).exists());
+    let content = fs::read_to_string(new_path).unwrap();
+    assert!(content.contains("name: deploy-v2"), "{content}");
+
+    let versions = mcp.tool(5, "list_versions", json!({ "path": new_path }));
+    assert!(versions["versions"].as_array().unwrap().len() >= 2);
+
+    let error = mcp.tool_error(
+        6,
+        "rename_asset",
+        json!({ "path": new_path, "new_name": "../escape" }),
+    );
+    assert!(error.contains("path separators"), "{error}");
+    mcp.close();
 }
 
 #[test]

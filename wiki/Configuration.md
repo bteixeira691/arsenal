@@ -173,7 +173,7 @@ Key syntax:
 - An empty string (`""`) disables an action.
 - A sequence is a prefix when it is a shorter prefix of a longer sequence; the pending prefix expires after 1 second.
 
-All 44 action names and their default bindings:
+All 45 action names and their default bindings:
 
 | Action name | Default | Action |
 | --- | --- | --- |
@@ -195,6 +195,7 @@ All 44 action names and their default bindings:
 | `edit` | `e` | Edit in `$EDITOR` |
 | `edit_inline` | `enter` | Edit document in-app |
 | `delete` | `d` | Delete (to trash) |
+| `rename` | `r` | Rename asset |
 | `yank_path` | `y` | Copy path (OSC 52) |
 | `reveal` | `o` | Reveal in file manager |
 | `rescan` | `R` | Rescan sources |

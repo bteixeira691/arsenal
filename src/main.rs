@@ -15,6 +15,7 @@ mod keys;
 mod lint;
 mod mcp;
 mod protocol;
+mod rename;
 mod search;
 mod suggest;
 mod sync;
@@ -299,6 +300,19 @@ enum Command {
         /// Restrict to one kind
         #[arg(long, value_name = "KIND")]
         kind: Option<String>,
+    },
+    /// Rename an asset within its source root and preserve its history
+    Rename {
+        /// Current asset name or path
+        asset: String,
+        /// New asset name
+        new_name: String,
+        /// Restrict to one kind
+        #[arg(long, value_name = "KIND")]
+        kind: Option<String>,
+        /// Emit JSON
+        #[arg(long)]
+        json: bool,
     },
     /// Find assets with identical content across sources
     Duplicates {
@@ -670,6 +684,18 @@ fn run(cli: Cli) -> Result<()> {
                 eprintln!("warning: {warning}");
             }
             edit_command(&cfg, &asset, parse_kind(kind)?)
+        }
+        Some(Command::Rename {
+            asset,
+            new_name,
+            kind,
+            json,
+        }) => {
+            let (cfg, warnings) = load_config(&config_path, &cli.roots)?;
+            for warning in warnings {
+                eprintln!("warning: {warning}");
+            }
+            rename_command(&cfg, &asset, &new_name, parse_kind(kind)?, json)
         }
         Some(Command::Duplicates { kind, json }) => {
             let (cfg, warnings) = load_config(&config_path, &cli.roots)?;
@@ -1198,6 +1224,39 @@ fn new_command(
 fn edit_command(cfg: &Config, query: &str, kind: Option<Kind>) -> Result<()> {
     let asset = resolve_asset(cfg, query, kind)?;
     editor::open(&asset.path, 1, &cfg.editor)
+}
+fn rename_command(
+    cfg: &Config,
+    query: &str,
+    new_name: &str,
+    kind: Option<Kind>,
+    json: bool,
+) -> Result<()> {
+    let asset = resolve_asset(cfg, query, kind)?;
+    let outcome = rename::rename(&asset, new_name, &history_root(), &cfg.history)
+        .map_err(|error| anyhow::anyhow!("{error}"))?;
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "kind": outcome.kind.as_str(),
+                "old_name": outcome.old_name,
+                "name": outcome.name,
+                "old_path": outcome.old_path.display().to_string(),
+                "path": outcome.path.display().to_string(),
+                "history": outcome.history,
+            }))?
+        );
+    } else {
+        println!(
+            "renamed {} `{}` -> `{}` ({})",
+            outcome.kind.as_str(),
+            outcome.old_name,
+            outcome.name,
+            outcome.path.display()
+        );
+    }
+    Ok(())
 }
 
 fn duplicates_command(cfg: &Config, kind: Option<Kind>, json: bool) -> Result<()> {

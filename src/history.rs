@@ -743,6 +743,38 @@ fn set_mode(_path: &Path, _mode: Option<u32>) -> Result<()> {
     Ok(())
 }
 
+/// Move all snapshots recorded under an asset's old path to its new path after
+/// a rename. Existing snapshots at the destination are merged and renumbered.
+pub fn migrate(root: &Path, old_path: &Path, new_path: &Path, bundle: bool) -> Result<usize> {
+    let old = target(old_path, bundle)?;
+    let new = target(new_path, bundle)?;
+    if old.key == new.key {
+        return Ok(0);
+    }
+    let _lock = lock_history(root, false)?;
+    let mut old_snapshots = read_index(root, &old)?;
+    if old_snapshots.is_empty() {
+        return Ok(0);
+    }
+    let moved = old_snapshots.len();
+    let mut combined = read_index(root, &new)?;
+    combined.append(&mut old_snapshots);
+    combined.sort_by_key(|snapshot| (snapshot.at, snapshot.version));
+    for (index, snapshot) in combined.iter_mut().enumerate() {
+        snapshot.version = index as u32 + 1;
+    }
+    write_index(root, &new, &combined)?;
+    let old_dir = index_dir(root, &old);
+    match fs::remove_dir_all(&old_dir) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(error).with_context(|| format!("removing {}", old_dir.display()));
+        }
+    }
+    Ok(moved)
+}
+
 /// Record a snapshot before an asset write. Failures are reported but never
 /// block the write itself.
 pub fn snapshot_before_write(
@@ -1009,6 +1041,35 @@ mod tests {
         let redacted = diff(root.path(), &path, true, None, None, true).unwrap();
         assert!(redacted.contains("content redacted"));
         assert!(!redacted.contains("SUPERSECRET"));
+    }
+
+    #[test]
+    fn migrate_moves_snapshots_to_the_renamed_path() {
+        let root = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let old = work.path().join("old.md");
+        let new = work.path().join("new.md");
+        fs::write(&old, "first\n").unwrap();
+        let cfg = HistoryCfg {
+            enabled: true,
+            max_versions: 10,
+            max_age_days: 0,
+            max_file_bytes: 25_000_000,
+        };
+        snapshot_before_write(root.path(), &old, false, "first", &cfg).unwrap();
+        fs::write(&old, "second\n").unwrap();
+        snapshot_before_write(root.path(), &old, false, "second", &cfg).unwrap();
+        fs::rename(&old, &new).unwrap();
+        let moved = migrate(root.path(), &old, &new, false).unwrap();
+        assert_eq!(moved, 2);
+        assert!(list(root.path(), &old, false).unwrap().is_empty());
+        let versions = list(root.path(), &new, false).unwrap();
+        assert_eq!(versions.len(), 2);
+        assert_eq!(versions[0].version, 2);
+        assert_eq!(versions[1].version, 1);
+        fs::write(&new, "third\n").unwrap();
+        let third = snapshot_before_write(root.path(), &new, false, "third", &cfg);
+        assert_eq!(third.as_deref(), Some("snapshot v3"));
     }
 
     #[test]

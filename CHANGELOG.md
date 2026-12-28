@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- `arsenal rename <ASSET> <NEW_NAME>` renames assets within their source root,
+  moves skill directories as a unit, updates frontmatter `name`, and migrates
+  snapshot history to the new path (TUI `r` / `:rename`, MCP `rename_asset`).
+
 ## 0.8.0
 
 ### Added

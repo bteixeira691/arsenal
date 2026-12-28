@@ -66,6 +66,7 @@ Every binding is remappable in `[keys]`; see [Configuration](Configuration#keys)
 | `e` | `edit` | Edit in `$EDITOR` |
 | `enter` | `edit_inline` | Edit document in-app |
 | `d` | `delete` | Delete (to trash) |
+| `r` | `rename` | Rename asset |
 | `y` | `yank_path` | Copy path (OSC 52) |
 | `o` | `reveal` | Reveal in file manager |
 | `R` | `rescan` | Rescan sources |
@@ -150,6 +151,13 @@ Press `I` (or `:import [PATH]`):
 - Inline editing: `ctrl-s` saves atomically, `ctrl-z`/`ctrl-r` undo/redo, discard confirmation appears when dirty.
 - `e` opens the asset in the configured external editor (`[editor].command`, else `$VISUAL`, `$EDITOR`, `vi`).
 - After editing, Arsenal reloads assets; after editing configuration it reloads config and keybindings.
+
+## Renaming assets
+
+Press `r` or run `:rename NEW_NAME`. The selected asset is renamed inside its
+source root: skills move as whole directories, flat assets rename their file,
+frontmatter `name` updates, and history follows the new path. Existing
+destinations are not overwritten.
 
 ## Creating, editing, and deleting sources
 

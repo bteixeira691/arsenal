@@ -95,7 +95,7 @@ Tool kind mapping used in `tool_call`:
 | `list_assets`, `list_versions`, `list_duplicates`, `list_sources`, `suggest_skills` | `search` |
 | `read_asset`, `lint_asset`, `diff_version`, `server_health` | `read` |
 | `delete_asset` | `delete` |
-| `create_asset`, `write_asset`, `install_asset`, `import_asset`, `export_asset`, `sync_asset`, `restore_version`, `install_bundled_skill` | `edit` |
+| `create_asset`, `write_asset`, `rename_asset`, `install_asset`, `import_asset`, `export_asset`, `sync_asset`, `restore_version`, `install_bundled_skill` | `edit` |
 | anything else | `other` |
 
 ## Limits, concurrency, and cancellation

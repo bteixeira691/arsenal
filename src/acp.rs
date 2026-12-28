@@ -429,6 +429,7 @@ fn tool_kind(tool: &str) -> &'static str {
         "delete_asset" => "delete",
         "create_asset"
         | "write_asset"
+        | "rename_asset"
         | "install_asset"
         | "import_asset"
         | "export_asset"

@@ -304,6 +304,35 @@ fn tui_search_sources_and_help_work_interactively() {
 }
 
 #[test]
+fn tui_renames_the_selected_skill() {
+    let sandbox = Sandbox::new();
+    write_skill(
+        &sandbox,
+        "deploy-service",
+        "Deploy services safely",
+        "# Deploy Service\n\nRun the preflight script and verify the health endpoint.",
+    );
+    sandbox.write_config(true, false);
+    let output = run_tui(&sandbox, &[], &[("rrenamed-skill\r", 500), ("q", 200)]);
+    assert!(
+        output.status.success(),
+        "TUI failed: {}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let screen = strip_ansi(&String::from_utf8_lossy(&output.stdout));
+    assert!(screen.contains("Renamed skill"), "{screen}");
+    assert!(!sandbox.skills().join("deploy-service").exists());
+    let renamed = sandbox.skills().join("renamed-skill/SKILL.md");
+    assert!(renamed.is_file());
+    assert!(
+        fs::read_to_string(renamed)
+            .unwrap()
+            .contains("name: renamed-skill")
+    );
+}
+
+#[test]
 fn tui_creates_and_deletes_a_skill() {
     let sandbox = Sandbox::new();
     write_skill(

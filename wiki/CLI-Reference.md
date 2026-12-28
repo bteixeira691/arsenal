@@ -39,6 +39,7 @@ arsenal instructions [--integration ID]
 arsenal new <KIND> <NAME> [--description TEXT]
                 [--integration ID | --dest PATH] [--json]
 arsenal edit <ASSET> [--kind KIND]
+arsenal rename <ASSET> <NEW_NAME> [--kind KIND] [--json]
 arsenal duplicates [--kind KIND] [--json]
 arsenal sync <ASSET> [--kind KIND] [--from PATH]
              [--integration ID...] [--dest PATH...]
@@ -123,6 +124,15 @@ Creates an asset from the kind template.
 ### `arsenal edit <ASSET> [--kind KIND]`
 
 Opens an existing asset in the configured external editor (`[editor].command`, else `$VISUAL`, `$EDITOR`, `vi`). `{file}` and `{line}` placeholders in `[editor].args` are substituted.
+
+### `arsenal rename <ASSET> <NEW_NAME> [--kind KIND] [--json]`
+
+Renames an asset within its current source root. Skills move as whole
+directories; flat assets rename their Markdown file. The frontmatter `name`
+field updates to the new slug (when the document already has frontmatter), the
+asset's snapshot history moves to the new path, and an existing destination is
+never overwritten. `--json` emits `kind`, `old_name`, `name`, `old_path`,
+`path`, and `history`.
 
 ### `arsenal remove [ASSET]`
 

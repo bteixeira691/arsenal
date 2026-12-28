@@ -10,7 +10,7 @@ This wiki documents **Arsenal 0.8.0**.
 - **CLI** with machine-readable JSON output for every management operation.
 - **Asset discovery** across the documented roots of OMP, Claude Code, OpenCode, Codex, Pi, Gemini CLI, Agents, and GitHub project layouts.
 - **Deterministic skill routing** with language, principle, task, and workspace path context.
-- **MCP server** over stdio with 18 tools and `file://` resources.
+- **MCP server** over stdio with 19 tools and `file://` resources.
 - **ACP v1 server** over stdio with tool-call updates, sessions, cancellation, and `session/list`.
 - **A2A v1 JSON-RPC server** over HTTP with an Agent Card, bearer authentication, streaming SSE, and a persistent bounded task store.
 - **History and safety**: content-addressed snapshots, trash, path-boundary enforcement, and atomic writes.
@@ -62,7 +62,7 @@ First launch creates a commented configuration at `~/.config/arsenal/config.toml
 | [Assets and Skills](Assets-and-Skills) | Asset kinds, layouts, frontmatter, routing metadata, lint rules, and lifecycle |
 | [TUI Guide](TUI-Guide) | Views, modes, every default key binding, forms, and command palette |
 | [CLI Reference](CLI-Reference) | Every command, flag, JSON output, and exit behavior |
-| [MCP Server](MCP-Server) | Protocol methods, all 18 tools, resources, limits, and security boundaries |
+| [MCP Server](MCP-Server) | Protocol methods, all 19 tools, resources, limits, and security boundaries |
 | [ACP Server](ACP-Server) | ACP v1 methods, updates, command forms, cancellation, and errors |
 | [A2A Server](A2A-Server) | Agent Card, RPC methods, auth, SSE, task persistence, and limits |
 | [Integrations and Storage](Integrations-and-Storage) | Integration roots, directories, environment variables, and data layout |

@@ -1227,6 +1227,7 @@ fn status_bar(f: &mut Frame, area: Rect, app: &App, theme: &ResolvedTheme) {
                     ("enter", "edit"),
                     ("e", "external"),
                     ("d", "delete"),
+                    ("r", "rename"),
                     ("?", "help"),
                 ] {
                     spans.push(Span::styled(

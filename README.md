@@ -77,6 +77,7 @@ arsenal suggest "deploy a service"       # rank skills for a prompt
 arsenal suggest "review my code" --changed --principle security --json
 arsenal instructions --integration claude  # print harness routing snippet
 arsenal new skill incident-runbook --description "Incident response"
+arsenal rename incident-runbook incident-playbook
 
 arsenal duplicates                       # find identical assets
 arsenal sync incident-runbook --integration claude --dry-run
@@ -285,6 +286,7 @@ keys). Every binding is remappable.
 | `enter` | Edit in the built-in editor |
 | `e` | Edit in `$EDITOR` |
 | `d` | Delete (confirmation, moves to trash) |
+| `r` | Rename the selected asset |
 | `y` | Copy path with OSC 52 |
 | `o` | Reveal in file manager |
 | `R` | Rescan sources |
@@ -515,6 +517,20 @@ the current (or an exact named) asset into every other visible same-kind root,
 excluding the asset's own source. It uses `skip` conflict handling and reports
 the sync counts in the status line.
 
+## Renaming assets
+
+Rename an asset within its source root:
+
+```sh
+arsenal rename <name|path> <new-name> --kind skill
+arsenal rename <name|path> <new-name> --json
+```
+
+Skills move as whole directories; flat assets rename their file. Frontmatter
+`name` updates to the new slug, snapshot history follows the asset to its new
+path, and an existing destination is never overwritten. In the TUI press `r`
+and enter the new name (`:rename NAME` works from the command palette).
+
 ## Removing assets and Arsenal
 
 Remove one managed asset:
@@ -672,6 +688,7 @@ arsenal suggest <PROMPT>... [--kind KIND] [--limit N]
 arsenal new <KIND> <NAME> [--description TEXT]
              [--integration ID | --dest PATH] [--json]
 arsenal edit <ASSET> [--kind KIND]
+arsenal rename <ASSET> <NEW_NAME> [--kind KIND] [--json]
 arsenal duplicates [--kind KIND] [--json]
 arsenal sync <ASSET> [--kind KIND] [--from PATH] [--integration ID...]
              [--dest PATH...] [--on-conflict skip|overwrite|rename]
@@ -804,6 +821,7 @@ Tools:
 | `read_asset` | Read Markdown, metadata, and a skill's file list |
 | `create_asset` | Scaffold or write a new asset in a configured root (`integration` supported) |
 | `write_asset` | Replace an existing asset's full Markdown document |
+| `rename_asset` | Rename an asset within its source root, updating its path, frontmatter name, and history |
 | `delete_asset` | Move an asset to the trash, or `purge` it |
 | `install_asset` | Clone a GitHub/git asset into a configured root (`integration` supported) |
 | `suggest_skills` | Rank skills using a prompt plus optional language, principle, path, and changed-file context; returns scores, matched terms, and confidence |

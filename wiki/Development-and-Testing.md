@@ -14,19 +14,20 @@
 | `src/ui.rs` | Rendering (header, list, preview, modals, help, forms) |
 | `src/asset.rs` | Asset kinds, frontmatter parsing, scanning, atomic writes, trash paths, templates |
 | `src/config.rs` | Configuration model/defaults/normalization, path resolution, themes, overlays |
-| `src/keys.rs` | Key chords, sequences, 44 actions, default keymap, keymap resolver |
+| `src/keys.rs` | Key chords, sequences, 45 actions, default keymap, keymap resolver |
 | `src/search.rs` | Fuzzy/tag/content search and sort modes |
 | `src/suggest.rs` | Lexical ranking, routing metadata, confidence scoring |
 | `src/context.rs` | Workspace context detection (languages, principles, paths, changed files) |
 | `src/lint.rs` | Per-kind validation and Agent Skills checks |
 | `src/history.rs` | Content-addressed snapshots, diff, restore, pruning, garbage collection |
 | `src/sync.rs` | Copying assets between sources with conflict handling |
+| `src/rename.rs` | Renaming assets with frontmatter update and history migration |
 | `src/transfer.rs` | Export/import zip and directory bundles with safety limits |
 | `src/install.rs` | Git clone/install resolution and copy |
 | `src/integrations.rs` | Known integration roots and kinds |
 | `src/bundled.rs` | Embedded skills and bundled-skill installation/status |
 | `src/editor.rs` | External editor invocation and file-manager reveal |
-| `src/mcp.rs` | MCP JSON-RPC server, 18 tools, resources, health |
+| `src/mcp.rs` | MCP JSON-RPC server, 19 tools, resources, health |
 | `src/protocol.rs` | Shared ACP/A2A command parser and MCP tool bridge |
 | `src/acp.rs` | ACP v1 stdio server |
 | `src/a2a/mod.rs` | A2A v1 JSON-RPC server, task store, Agent Card binding |

@@ -519,6 +519,88 @@ fn suggest_ranks_exact_synonyms_and_filters() {
 }
 
 #[test]
+fn rename_moves_skill_updates_frontmatter_and_preserves_history() {
+    let sb = Sandbox::new();
+    let root = sb.root().join("skills-root");
+    let root_s = root.display().to_string();
+    let root_arg = format!("skill={root_s}");
+
+    sb.run_ok(&[
+        "new",
+        "skill",
+        "demo",
+        "--description",
+        "Use when testing rename",
+        "--dest",
+        &root_s,
+    ]);
+    let old_dir = root.join("demo");
+    fs::create_dir_all(old_dir.join("scripts")).unwrap();
+    fs::write(old_dir.join("scripts/check.sh"), "echo ok\n").unwrap();
+    let document = fs::read_to_string(old_dir.join("SKILL.md")).unwrap();
+    assert!(document.contains("name: demo"));
+
+    let output = sb.run_ok(&[
+        "--root",
+        root_arg.as_str(),
+        "rename",
+        "demo",
+        "Renamed Demo",
+        "--kind",
+        "skill",
+        "--json",
+    ]);
+    let renamed = parse_json(&output.stdout, &["rename"]);
+    let new_path = root.join("renamed-demo").join("SKILL.md");
+    assert_eq!(renamed["kind"], "skill");
+    assert_eq!(renamed["old_name"], "demo");
+    assert_eq!(renamed["name"], "renamed-demo");
+    assert_eq!(
+        Path::new(renamed["path"].as_str().unwrap()),
+        new_path.as_path()
+    );
+    assert!(!old_dir.exists());
+    assert!(new_path.is_file());
+    assert!(root.join("renamed-demo/scripts/check.sh").is_file());
+    let updated = fs::read_to_string(&new_path).unwrap();
+    assert!(updated.contains("name: renamed-demo\n"), "{updated}");
+
+    let history = sb.run_ok(&[
+        "--root",
+        root_arg.as_str(),
+        "history",
+        "renamed-demo",
+        "--kind",
+        "skill",
+        "--json",
+    ]);
+    let versions: Vec<Value> = stdout(&history)
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert!(!versions.is_empty(), "rename should preserve history");
+    assert_eq!(versions[0]["summary"], "rename");
+
+    fs::create_dir_all(root.join("taken")).unwrap();
+    let conflict = sb.run_fail(&[
+        "--root",
+        root_arg.as_str(),
+        "rename",
+        "renamed-demo",
+        "taken",
+        "--kind",
+        "skill",
+    ]);
+    assert!(
+        stderr(&conflict).contains("already exists"),
+        "{}",
+        stderr(&conflict)
+    );
+    assert!(new_path.is_file());
+}
+
+#[test]
 fn new_lint_and_edit_lifecycle() {
     let sb = Sandbox::new();
     let root = sb.root().join("skills-root");

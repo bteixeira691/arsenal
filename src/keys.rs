@@ -293,6 +293,7 @@ pub enum Action {
     Edit,
     EditInline,
     Delete,
+    Rename,
     YankPath,
     Reveal,
     Rescan,
@@ -322,7 +323,7 @@ pub enum Action {
 }
 
 impl Action {
-    pub const ALL: [Action; 44] = [
+    pub const ALL: [Action; 45] = [
         Action::Quit,
         Action::Help,
         Action::Command,
@@ -341,6 +342,7 @@ impl Action {
         Action::Edit,
         Action::EditInline,
         Action::Delete,
+        Action::Rename,
         Action::YankPath,
         Action::Reveal,
         Action::Rescan,
@@ -389,6 +391,7 @@ impl Action {
             Action::Edit => "edit",
             Action::EditInline => "edit_inline",
             Action::Delete => "delete",
+            Action::Rename => "rename",
             Action::YankPath => "yank_path",
             Action::Reveal => "reveal",
             Action::Rescan => "rescan",
@@ -438,6 +441,7 @@ impl Action {
             Action::Edit => "Edit in $EDITOR",
             Action::EditInline => "Edit document in-app",
             Action::Delete => "Delete (to trash)",
+            Action::Rename => "Rename asset",
             Action::YankPath => "Copy path (OSC 52)",
             Action::Reveal => "Reveal in file manager",
             Action::Rescan => "Rescan sources",
@@ -494,6 +498,7 @@ pub const DEFAULT_BINDINGS: &[(Action, &str)] = &[
     (Action::Edit, "e"),
     (Action::EditInline, "enter"),
     (Action::Delete, "d"),
+    (Action::Rename, "r"),
     (Action::YankPath, "y"),
     (Action::Reveal, "o"),
     (Action::Rescan, "R"),

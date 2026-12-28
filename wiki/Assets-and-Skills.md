@@ -137,6 +137,7 @@ Run `arsenal lint [QUERY] [--kind KIND] [--json] [--strict]`, or press `L` in th
 | Read | `arsenal list --json` / TUI preview | preview pane | `read_asset` |
 | Create | `arsenal new KIND NAME` | `a` | `create_asset` |
 | Edit | `arsenal edit ASSET` | `enter` inline / `e` external | `write_asset` |
+| Rename | `arsenal rename ASSET NEW_NAME` | `r` / `:rename NAME` | `rename_asset` |
 | Delete | `arsenal remove ASSET` | `d` | `delete_asset` |
 | Lint | `arsenal lint` | `L` | `lint_asset` |
 | History | `arsenal history` | `H` | `list_versions` |

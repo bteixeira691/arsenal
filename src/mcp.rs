@@ -27,16 +27,18 @@ use crate::history;
 use crate::install;
 use crate::integrations;
 use crate::lint;
+use crate::rename;
 use crate::search::{self, SortMode};
 use crate::suggest;
 use crate::sync;
 use crate::transfer;
 
-pub(crate) const TOOL_NAMES: [&str; 18] = [
+pub(crate) const TOOL_NAMES: [&str; 19] = [
     "list_assets",
     "read_asset",
     "create_asset",
     "write_asset",
+    "rename_asset",
     "delete_asset",
     "install_asset",
     "lint_asset",
@@ -270,7 +272,7 @@ impl Server {
             "instructions": format!(
                  "Arsenal manages Markdown skills, agents, commands, rules, and snippets in configured source roots. \
                  Use list_assets to discover assets and read_asset to inspect one. Use create_asset, write_asset, \
-                 install_asset, and delete_asset to change them. lint_asset validates an asset; list_versions, \
+                 rename_asset, install_asset, and delete_asset to change them. lint_asset validates an asset; list_versions, \
                  diff_version, and restore_version operate on snapshots; export_asset and import_asset move bundles; \
                  suggest_skills ranks assets for a prompt with optional language, principle, and path context and reports match confidence; list_duplicates finds identical assets and sync_asset copies \
                  one into other configured roots; install_bundled_skill installs Arsenal's bundled skills into a \
@@ -299,6 +301,7 @@ impl Server {
             "read_asset" => self.read_asset(&arguments),
             "create_asset" => self.create_asset(&arguments),
             "write_asset" => self.write_asset(&arguments),
+            "rename_asset" => self.rename_asset(&arguments),
             "delete_asset" => self.delete_asset(&arguments),
             "install_asset" => self.install_asset(&arguments),
             "lint_asset" => self.lint_asset(&arguments),
@@ -477,6 +480,39 @@ impl Server {
             "path": asset.path.display().to_string(),
             "bytes": content.len(),
             "history": history_note
+        }))
+    }
+
+    fn rename_asset(&self, args: &Value) -> ToolResult {
+        let assets = self.scan();
+        let asset = resolve_asset(&assets, args)?;
+        if !self.destination_allowed(&asset.path) {
+            return Err(ToolError::invalid(
+                "asset path must stay inside a configured source",
+            ));
+        }
+        let new_name = required_str(args, "new_name")?;
+        let _lock = lock_asset(&asset.path)?;
+        let outcome = rename::rename(asset, &new_name, &data_root("history"), &self.cfg.history)
+            .map_err(|error| match error {
+                asset::RenameError::InvalidName(_)
+                | asset::RenameError::Exists(_)
+                | asset::RenameError::Unchanged(_) => ToolError::invalid(error.to_string()),
+                asset::RenameError::Io(_) => ToolError::Failed(error.to_string()),
+            })?;
+        if !self.destination_allowed(&outcome.path) {
+            return Err(ToolError::invalid(
+                "renamed asset path must stay inside a configured source",
+            ));
+        }
+        Ok(json!({
+            "renamed": true,
+            "kind": outcome.kind.as_str(),
+            "old_name": outcome.old_name,
+            "name": outcome.name,
+            "old_path": outcome.old_path.display().to_string(),
+            "path": outcome.path.display().to_string(),
+            "history": outcome.history
         }))
     }
 
@@ -1655,6 +1691,30 @@ fn tools() -> Vec<Value> {
                 "additionalProperties": false
             },
             "annotations": { "destructiveHint": true, "idempotentHint": true }
+        }),
+        json!({
+            "name": "rename_asset",
+            "title": "Rename asset",
+            "description": "Rename an asset within its source root, moving skills as whole directories and updating the frontmatter name while preserving snapshot history.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "Asset file path, or a skill directory"
+                    },
+                    "kind": kind,
+                    "name": { "type": "string" },
+                    "new_name": {
+                        "type": "string",
+                        "description": "New asset name"
+                    }
+                },
+                "anyOf": [{ "required": ["path"] }, { "required": ["name"] }],
+                "required": ["new_name"],
+                "additionalProperties": false
+            },
+            "annotations": { "destructiveHint": true, "idempotentHint": false }
         }),
         json!({
             "name": "delete_asset",

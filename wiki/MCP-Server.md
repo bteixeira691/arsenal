@@ -30,7 +30,7 @@ During `initialize`, it echoes the requested version if supported, otherwise res
 | --- | --- |
 | `initialize` | Returns protocol version, capabilities (`tools.listChanged: false`, `resources.subscribe: false`, `resources.listChanged: false`), server info, and instructions |
 | `ping` | Returns `{}` |
-| `tools/list` | Returns 18 tool definitions; supports opaque cursor pagination via `nextCursor` |
+| `tools/list` | Returns 19 tool definitions; supports opaque cursor pagination via `nextCursor` |
 | `tools/call` | Executes a tool by `name` with `arguments`; object results include both text content and `structuredContent` |
 | `resources/list` | Lists every asset as a `file://` resource; supports cursor pagination |
 | `resources/templates/list` | Returns an empty template list |
@@ -64,6 +64,7 @@ All tools validate arguments and return MCP content blocks. Success payloads are
 | --- | --- | --- |
 | `create_asset` | `kind`, `name` required; `description?`, `content?`, `dest?`, `integration?`, `overwrite?` | Creates scaffold or exact Markdown; `dest` and `integration` are mutually exclusive |
 | `write_asset` | `path` or `name`; `content` required; `kind?` | Replaces the whole document; checks the file fingerprint since read |
+| `rename_asset` | `path` or `name`; `new_name` required; `kind?` | Renames within the source root, moving skill directories and preserving history; refuses existing destinations |
 | `delete_asset` | `path` or `name`; `kind?`, `purge?` | Moves to trash unless `purge: true`; skills are removed as whole directories |
 | `install_asset` | `url` required; `kind?`, `dest?`, `integration?`, `name?`, `ref?`, `subdir?`, `force?` | Clones only public HTTP(S)/SSH/git repositories; rejects `file://`, loopback, private hosts |
 | `export_asset` | `path` or `name`; `dest` required; `kind?`, `format?` (`zip`/`dir`), `force?` | Destination must be inside a configured source or the Arsenal exports directory |

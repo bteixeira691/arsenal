@@ -598,6 +598,34 @@ impl std::fmt::Display for CreateError {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RenameError {
+    InvalidName(String),
+    Exists(PathBuf),
+    Unchanged(String),
+    Io(String),
+}
+
+impl std::fmt::Display for RenameError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            RenameError::InvalidName(message) => write!(f, "{message}"),
+            RenameError::Exists(path) => write!(f, "{} already exists", path.display()),
+            RenameError::Unchanged(name) => write!(f, "asset is already named `{name}`"),
+            RenameError::Io(message) => write!(f, "{message}"),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RenamedAsset {
+    pub old_name: String,
+    pub name: String,
+    pub old_path: PathBuf,
+    pub path: PathBuf,
+    pub kind: Kind,
+}
+
 /// Destination file for a new asset of `kind`. Skills live in a directory as
 /// `SKILL.md`; every other kind is a single Markdown file.
 pub fn asset_path(source: &Source, kind: Kind, name: &str) -> PathBuf {
@@ -777,6 +805,154 @@ pub fn write_atomic(path: &Path, contents: &str) -> std::io::Result<()> {
     Ok(())
 }
 
+/// New entrypoint path for a renamed asset. Skills keep their parent directory
+/// and move to a sibling directory named `slug`; flat assets keep their parent
+/// directory and change file stem.
+pub fn rename_entry_path(asset: &Asset, slug: &str) -> PathBuf {
+    if asset.is_bundle() {
+        let old_dir = asset.path.parent().unwrap_or(Path::new("."));
+        let parent = old_dir.parent().unwrap_or(Path::new("."));
+        parent.join(slug).join("SKILL.md")
+    } else {
+        asset.path.with_file_name(format!("{slug}.md"))
+    }
+}
+
+/// Rename an asset in place (same source root) and update the frontmatter
+/// `name` field so the displayed name and lint slug stay in sync.
+pub fn rename_asset(asset: &Asset, new_name: &str) -> Result<RenamedAsset, RenameError> {
+    validate_name(new_name).map_err(RenameError::InvalidName)?;
+    let slug = slugify(new_name);
+    if slug.is_empty() {
+        return Err(RenameError::InvalidName(
+            "name must contain at least one letter or digit".into(),
+        ));
+    }
+    let new_entry = rename_entry_path(asset, &slug);
+    let bundle = asset.is_bundle();
+    let (old_move, new_move) = if bundle {
+        (
+            asset
+                .path
+                .parent()
+                .ok_or_else(|| RenameError::Io(format!("{} has no parent", asset.path.display())))?
+                .to_path_buf(),
+            new_entry
+                .parent()
+                .ok_or_else(|| RenameError::Io(format!("{} has no parent", new_entry.display())))?
+                .to_path_buf(),
+        )
+    } else {
+        (asset.path.clone(), new_entry.clone())
+    };
+    if old_move == new_move {
+        return Err(RenameError::Unchanged(slug));
+    }
+    let metadata = fs::symlink_metadata(&old_move)
+        .map_err(|error| RenameError::Io(format!("{}: {error}", old_move.display())))?;
+    if metadata.file_type().is_symlink() {
+        return Err(RenameError::Io(format!(
+            "{} is a symbolic link; refusing to rename it",
+            old_move.display()
+        )));
+    }
+    match fs::symlink_metadata(&new_move) {
+        Ok(_) => {
+            let same = fs::canonicalize(&old_move)
+                .ok()
+                .zip(fs::canonicalize(&new_move).ok())
+                .is_some_and(|(old, new)| old == new);
+            if !same {
+                return Err(RenameError::Exists(new_entry));
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(RenameError::Io(format!("{}: {error}", new_move.display())));
+        }
+    }
+    let raw = fs::read_to_string(&asset.path)
+        .map_err(|error| RenameError::Io(format!("{}: {error}", asset.path.display())))?;
+    let updated = rename_document(&raw, asset.kind, &slug);
+    fs::rename(&old_move, &new_move)
+        .map_err(|error| RenameError::Io(format!("renaming {:?}: {error}", old_move)))?;
+    if updated != raw
+        && let Err(error) = write_atomic(&new_entry, &updated)
+    {
+        let _ = fs::rename(&new_move, &old_move);
+        return Err(RenameError::Io(format!("{}: {error}", new_entry.display())));
+    }
+    Ok(RenamedAsset {
+        old_name: asset.name.clone(),
+        name: slug,
+        old_path: asset.path.clone(),
+        path: new_entry,
+        kind: asset.kind,
+    })
+}
+
+/// Rewrite the top-level frontmatter `name` field while preserving BOM, line
+/// endings, formatting, and body content. Kinds that require a name get one
+/// inserted when frontmatter exists without it.
+fn rename_document(raw: &str, kind: Kind, slug: &str) -> String {
+    let (bom, document) = match raw.strip_prefix('\u{feff}') {
+        Some(rest) => ("\u{feff}", rest),
+        None => ("", raw),
+    };
+    let mut lines: Vec<String> = document.split_inclusive('\n').map(str::to_string).collect();
+    if lines.is_empty() || line_content(&lines[0]).trim() != "---" {
+        return raw.to_string();
+    }
+    let Some(end) = lines
+        .iter()
+        .skip(1)
+        .position(|line| matches!(line_content(line).trim(), "---" | "..."))
+    else {
+        return raw.to_string();
+    };
+    let end = end + 1;
+    let mut replaced = false;
+    for line in lines.iter_mut().take(end).skip(1) {
+        let (content, ending) = line_parts(line);
+        if content.starts_with([' ', '\t']) {
+            continue;
+        }
+        let Some((key, _)) = content.split_once(':') else {
+            continue;
+        };
+        if key.trim() != "name" {
+            continue;
+        }
+        *line = format!("name: {}{ending}", yaml_scalar(slug));
+        replaced = true;
+        break;
+    }
+    if !replaced && matches!(kind, Kind::Skill | Kind::Agent | Kind::Snippet) {
+        let (_, first_ending) = line_parts(&lines[0]);
+        let ending = if first_ending.is_empty() {
+            "\n"
+        } else {
+            first_ending
+        };
+        lines.insert(1, format!("name: {}{ending}", yaml_scalar(slug)));
+    }
+    format!("{bom}{}", lines.concat())
+}
+
+fn line_parts(line: &str) -> (&str, &str) {
+    if let Some(content) = line.strip_suffix("\r\n") {
+        (content, "\r\n")
+    } else if let Some(content) = line.strip_suffix('\n') {
+        (content, "\n")
+    } else {
+        (line, "")
+    }
+}
+
+fn line_content(line: &str) -> &str {
+    line_parts(line).0
+}
+
 /// Recursively copy `src` into `dst`, preserving file permissions and skipping
 /// `.git` entries. Returns the number of files copied.
 pub fn copy_tree(src: &Path, dst: &Path) -> Result<usize, String> {
@@ -923,6 +1099,93 @@ mod tests {
         assert!(validate_name("My Skill").is_ok());
         assert!(validate_name("../evil").is_err());
         assert!(validate_name("").is_err());
+    }
+
+    #[test]
+    fn renames_skill_bundle_and_updates_frontmatter() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("old-skill");
+        fs::create_dir_all(dir.join("scripts")).unwrap();
+        fs::write(
+            dir.join("SKILL.md"),
+            "---\nname: old-skill\ndescription: Demo\n---\n\n# Body\n",
+        )
+        .unwrap();
+        fs::write(dir.join("scripts/run.sh"), "echo ok\n").unwrap();
+        let asset = Asset::load(&dir.join("SKILL.md"), Kind::Skill, "/tmp").unwrap();
+        let renamed = rename_asset(&asset, "New Skill").unwrap();
+        assert_eq!(renamed.name, "new-skill");
+        assert_eq!(renamed.path, root.path().join("new-skill/SKILL.md"));
+        assert!(!dir.exists());
+        assert!(renamed.path.is_file());
+        assert!(root.path().join("new-skill/scripts/run.sh").is_file());
+        let content = fs::read_to_string(&renamed.path).unwrap();
+        assert!(content.contains("name: new-skill\n"));
+        assert!(content.contains("# Body"));
+    }
+
+    #[test]
+    fn renames_flat_asset_and_preserves_line_endings() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("old.md");
+        fs::write(
+            &path,
+            "\u{feff}---\r\ndescription: Demo\r\nname: old\r\ntags: [a]\r\n---\r\nBody\r\n",
+        )
+        .unwrap();
+        let asset = Asset::load(&path, Kind::Agent, "/tmp").unwrap();
+        let renamed = rename_asset(&asset, "new").unwrap();
+        assert_eq!(renamed.path, root.path().join("new.md"));
+        assert!(!path.exists());
+        let content = fs::read_to_string(&renamed.path).unwrap();
+        assert_eq!(
+            content,
+            "\u{feff}---\r\ndescription: Demo\r\nname: new\r\ntags: [a]\r\n---\r\nBody\r\n"
+        );
+    }
+
+    #[test]
+    fn rename_rejects_invalid_names_conflicts_and_symlinks() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("demo.md");
+        fs::write(&path, "---\nname: demo\ndescription: x\n---\nbody\n").unwrap();
+        let asset = Asset::load(&path, Kind::Snippet, "/tmp").unwrap();
+        assert!(matches!(
+            rename_asset(&asset, ".."),
+            Err(RenameError::InvalidName(_))
+        ));
+        assert!(matches!(
+            rename_asset(&asset, "demo"),
+            Err(RenameError::Unchanged(_))
+        ));
+        fs::write(root.path().join("taken.md"), "exists").unwrap();
+        assert!(matches!(
+            rename_asset(&asset, "taken"),
+            Err(RenameError::Exists(_))
+        ));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let link = root.path().join("link.md");
+            symlink(&path, &link).unwrap();
+            let linked = Asset {
+                path: link,
+                ..asset.clone()
+            };
+            assert!(matches!(
+                rename_asset(&linked, "other"),
+                Err(RenameError::Io(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn rename_adds_missing_required_name_and_keeps_optional_name_absent() {
+        let raw = "---\ndescription: Demo\n---\nBody\n";
+        let skill = rename_document(raw, Kind::Skill, "renamed");
+        assert_eq!(skill, "---\nname: renamed\ndescription: Demo\n---\nBody\n");
+        let command = rename_document(raw, Kind::Command, "renamed");
+        assert_eq!(command, raw);
     }
 
     #[test]

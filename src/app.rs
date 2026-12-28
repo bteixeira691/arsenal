@@ -19,6 +19,7 @@ use crate::history;
 use crate::install;
 use crate::keys::{Action, Chord, Key, KeySeq, Keymap, Resolution};
 use crate::lint;
+use crate::rename;
 use crate::search::{self, SortMode};
 use crate::suggest;
 use crate::sync;
@@ -2981,6 +2982,19 @@ impl App {
                     }
                 }
             }
+            Action::Rename => {
+                if self.view != View::Assets {
+                    self.set_status(
+                        "Switch to the assets tab to rename an asset",
+                        Level::Warning,
+                    );
+                } else if self.current().is_none() {
+                    self.set_status("No asset selected", Level::Warning);
+                } else {
+                    self.mode = Mode::Command;
+                    self.input.set("rename ");
+                }
+            }
             Action::YankPath => {
                 let path = if self.view == View::Sources {
                     self.selected_source().map(|source| source.path)
@@ -3164,6 +3178,50 @@ impl App {
         }
     }
 
+    fn rename_current(&mut self, new_name: &str) {
+        if self.view != View::Assets {
+            self.set_status(
+                "Switch to the assets tab to rename an asset",
+                Level::Warning,
+            );
+            return;
+        }
+        if self.busy() {
+            self.set_status("Another operation is still running", Level::Warning);
+            return;
+        }
+        let Some(asset) = self.current().cloned() else {
+            self.set_status("No asset selected", Level::Warning);
+            return;
+        };
+        match rename::rename(
+            &asset,
+            new_name,
+            &self.data_dir.join("history"),
+            &self.cfg.history,
+        ) {
+            Ok(outcome) => {
+                self.reload(false);
+                self.select_path(&outcome.path);
+                let suffix = outcome
+                    .history
+                    .map(|note| format!(" ({note})"))
+                    .unwrap_or_default();
+                self.set_status(
+                    format!(
+                        "Renamed {} `{}` -> `{}`{}",
+                        outcome.kind.as_str(),
+                        outcome.old_name,
+                        outcome.name,
+                        suffix
+                    ),
+                    Level::Success,
+                );
+            }
+            Err(error) => self.set_status(format!("Rename failed: {error}"), Level::Error),
+        }
+    }
+
     fn perform_delete(&mut self, path: &Path, label: &str) {
         if self.busy() {
             self.set_status("Another operation is still running", Level::Warning);
@@ -3321,6 +3379,14 @@ impl App {
                 {
                     form.path.set(path);
                     form.focus = SourceField::Kind;
+                }
+            }
+            "rename" | "mv" => {
+                let new_name = line[command.len()..].trim();
+                if new_name.is_empty() {
+                    self.set_status("Usage: :rename NEW_NAME", Level::Error);
+                } else {
+                    self.rename_current(new_name);
                 }
             }
             "delete" | "del" | "rm" => self.run_action(Action::Delete),
@@ -4217,6 +4283,33 @@ mod tests {
                 .iter()
                 .any(|row| row.path == missing_labeled_path)
         );
+    }
+
+    #[test]
+    fn rename_key_and_command_move_selected_asset() {
+        let dir = tempfile::tempdir().unwrap();
+        let skill_dir = dir.path().join("skills/deploy");
+        create_skill(&skill_dir, "deploy");
+        let mut app = app_with_sources(dir.path());
+        app.data_dir = dir.path().join("data");
+        app.on_key(key(KeyCode::Char('r')));
+        assert_eq!(app.mode, Mode::Command);
+        assert_eq!(app.input.value, "rename ");
+        type_text(&mut app, "Deploy Service");
+        app.on_key(key(KeyCode::Enter));
+        assert_eq!(app.mode, Mode::Normal);
+        assert!(!skill_dir.exists());
+        let renamed_dir = dir.path().join("skills/deploy-service");
+        let document = fs::read_to_string(renamed_dir.join("SKILL.md")).unwrap();
+        assert!(document.contains("name: deploy-service"), "{document}");
+        assert_eq!(app.current().unwrap().name, "deploy-service");
+        let history = history::list(
+            &app.data_dir.join("history"),
+            &renamed_dir.join("SKILL.md"),
+            true,
+        )
+        .unwrap();
+        assert!(!history.is_empty());
     }
 
     #[test]
