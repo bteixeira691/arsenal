@@ -8,9 +8,21 @@ This page covers installing, verifying, upgrading, and uninstalling Arsenal 0.8.
 | --- | --- |
 | macOS arm64 / x64 | Release binary + npm package |
 | Linux arm64 / x64 (glibc) | Release binary + npm package |
-| Windows x64 | Release binary + npm package; static MSVC runtime, no VC++ Redistributable required |
+| Windows x64 | Release binary + Winget + npm package; static MSVC runtime, no VC++ Redistributable required |
 
 Source builds require **Rust 1.88 or newer**.
+
+## Install with winget (Windows)
+
+```powershell
+winget install --id Bteixeira.Arsenal --exact
+arsenal
+```
+
+The [`Bteixeira.Arsenal`](https://github.com/microsoft/winget-pkgs/tree/master/manifests/b/Bteixeira/Arsenal)
+package installs the portable Windows x64 binary and exposes the `arsenal`
+command. Requires the Windows Package Manager (`winget`) available on Windows
+10/11 through App Installer.
 
 ## Install with Bun or npm
 
@@ -84,6 +96,7 @@ Use `arsenal config init --force` to rewrite the default configuration later.
 
 ## Upgrade
 
+- **winget**: run `winget upgrade --id Bteixeira.Arsenal --exact`.
 - **npm/Bun launcher**: reinstall or update the global package, or set `ARSENAL_BINARY` to a new local build.
 - **Cargo source install**: rerun `cargo install --path . --root "$HOME/.local" --force`.
 - **Repo-local/.config**: configuration files are preserved across upgrades. Unknown old sections are ignored by the configuration parser.
@@ -94,7 +107,7 @@ Use `arsenal config init --force` to rewrite the default configuration later.
 arsenal uninstall
 ```
 
-This removes the executable. When launched through the npm/Bun launcher, it also removes the launcher cache and tries to uninstall the global `arsenal-tui` package. Configuration, history, trash, and managed assets are preserved.
+This removes the executable. When launched through the npm/Bun launcher, it also removes the launcher cache and tries to uninstall the global `arsenal-tui` package. When installed through Winget, uninstall with `winget uninstall --id Bteixeira.Arsenal --exact`. Configuration, history, trash, and managed assets are preserved.
 
 The command refuses to remove development builds under `target/debug/` or `target/release/`.
 

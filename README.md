@@ -24,6 +24,18 @@ and protocol is in [`wiki/`](wiki/Home.md). Release notes are in
 
 ## Install
 
+### Windows Package Manager (winget)
+
+```powershell
+winget install --id Bteixeira.Arsenal --exact
+arsenal
+```
+
+Arsenal is available in the Winget community repository as the
+[`Bteixeira.Arsenal`](https://github.com/microsoft/winget-pkgs/tree/master/manifests/b/Bteixeira/Arsenal)
+package. The package installs the portable Windows x64 binary and exposes the
+`arsenal` command.
+
 ### Bun or npm
 
 ```sh
@@ -46,7 +58,7 @@ Supported targets:
 
 - macOS arm64 and x64
 - Linux arm64 and x64 (glibc)
-- Windows x64 — static MSVC runtime, no Visual C++ Redistributable required
+- Windows x64 — Winget or Bun/npm; static MSVC runtime, no Visual C++ Redistributable required
 
 ### From source
 
