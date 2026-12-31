@@ -2,7 +2,7 @@
 
 Arsenal is a local-first terminal UI and CLI for managing the Markdown assets used by coding agents: **skills**, **agents**, **commands**, **rules**, and **snippets**. It can also serve the same catalog to agents over **MCP**, **ACP**, and **A2A**.
 
-This wiki documents **Arsenal 0.8.0**.
+This wiki documents **Arsenal 0.8.1**.
 
 ## What Arsenal does
 
@@ -69,7 +69,7 @@ First launch creates a commented configuration at `~/.config/arsenal/config.toml
 | [Bundled Skills](Bundled-Skills) | `discovery-skills`, `skill-creator`, `arsenal bundled`, and `arsenal instructions` |
 | [Development and Testing](Development-and-Testing) | Source layout, build/test commands, CI, and release process |
 | [Troubleshooting](Troubleshooting) | Common failures and exact fixes |
-| [Release Notes](Release-Notes) | Arsenal 0.8.0 changes and migration notes |
+| [Release Notes](Release-Notes) | Arsenal 0.8.1 changes and migration notes |
 
 ## Core concepts
 

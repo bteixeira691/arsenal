@@ -18,7 +18,7 @@ The same catalog can be served to agents over [MCP](#mcp-server),
 
 Full documentation for every configuration option, CLI command, TUI feature,
 and protocol is in [`wiki/`](wiki/Home.md). Release notes are in
-[CHANGELOG.md](CHANGELOG.md) (current release: 0.8.0).
+[CHANGELOG.md](CHANGELOG.md) (current release: 0.8.1).
 
 ![Arsenal TUI](images/layout.jpg)
 

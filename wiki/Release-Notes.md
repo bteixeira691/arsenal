@@ -1,5 +1,31 @@
 # Release Notes
 
+## Arsenal 0.8.1
+
+This release adds in-place asset renaming across the CLI, TUI, and protocol servers, plus distribution documentation for Winget and a public privacy policy.
+
+### Added
+
+- **Asset rename**:
+  - CLI `arsenal rename <ASSET> <NEW_NAME> [--kind KIND] [--json]`.
+  - TUI `r` and `:rename NEW_NAME`.
+  - MCP `rename_asset` tool (19 tools total), also available through ACP/A2A.
+  - Skills move as whole directories, flat assets rename their file, frontmatter `name` updates in place, and snapshot history migrates to the new path.
+  - Existing destinations are never overwritten; symlinks and invalid names are rejected.
+- **Winget distribution docs**: install, upgrade, and uninstall instructions for `Bteixeira.Arsenal`.
+- **Privacy policy**: `PRIVACY.md` documents local storage, user-initiated network access, token handling, retention/deletion, and user controls.
+
+### Changed
+
+- ACP maps `rename_asset` to the `edit` tool kind.
+
+### Release files
+
+- `Cargo.toml`: `version = "0.8.1"`
+- `packaging/npm/package.json`: `"version": "0.8.1"`
+- `packaging/README.md`: `v0.8.1` release tag
+- `CHANGELOG.md`
+
 ## Arsenal 0.8.0
 
 This release removes the built-in model-testing surface and adds ACP and A2A protocol support on top of the existing MCP tool layer.

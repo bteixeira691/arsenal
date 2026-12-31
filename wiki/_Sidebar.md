@@ -1,4 +1,4 @@
-**Arsenal 0.8.0 Wiki**
+**Arsenal 0.8.1 Wiki**
 
 - [Home](Home)
 - [Installation](Installation)

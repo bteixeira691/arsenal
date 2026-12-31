@@ -38,7 +38,7 @@ arsenal a2a --max-tasks 100 --task-ttl-seconds 3600
 | --- | --- |
 | `GET /.well-known/agent-card.json` | Agent Card with `ETag`, `Cache-Control: public, max-age=300`, and `If-None-Match` → `304 Not Modified` |
 | `GET /.well-known/agent.json` | Alias of the Agent Card |
-| `GET /health` | `{"status":"ok","name":"arsenal","version":"0.8.0"}` |
+| `GET /health` | `{"status":"ok","name":"arsenal","version":"0.8.1"}` |
 | `POST /a2a`, `POST /`, `POST /rpc` | JSON-RPC 2.0 A2A requests |
 
 Request validation:
@@ -58,7 +58,7 @@ The card is built by `src/a2a/card.rs` and includes:
 - `description`
 - `supportedInterfaces`: one `JSONRPC` interface at `<base_url>/a2a`, `protocolVersion: "1.0"`
 - `provider`: Arsenal / repository URL
-- `version`: compiled package version (`0.8.0`)
+- `version`: compiled package version (`0.8.1`)
 - `documentationUrl`: repository URL
 - `capabilities`: `streaming: true`, `pushNotifications: false`, `extendedAgentCard: true`
 - `defaultInputModes`: `["application/json", "text/plain"]`

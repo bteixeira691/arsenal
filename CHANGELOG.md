@@ -1,12 +1,15 @@
 # Changelog
 
-## Unreleased
+## 0.8.1
 
 ### Added
 
 - `arsenal rename <ASSET> <NEW_NAME>` renames assets within their source root,
   moves skill directories as a unit, updates frontmatter `name`, and migrates
   snapshot history to the new path (TUI `r` / `:rename`, MCP `rename_asset`).
+- Winget package publishing as `Bteixeira.Arsenal`, with installation, upgrade,
+  and uninstall instructions in the README and wiki.
+- Public privacy policy in `PRIVACY.md`, linked from the README.
 
 ## 0.8.0
 

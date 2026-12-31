@@ -32,7 +32,7 @@ arsenal acp
 ```json
 {
   "protocolVersion": 1,
-  "agentInfo": { "name": "arsenal", "title": "Arsenal", "version": "0.8.0" },
+  "agentInfo": { "name": "arsenal", "title": "Arsenal", "version": "0.8.1" },
   "agentCapabilities": {
     "loadSession": false,
     "promptCapabilities": {
@@ -122,7 +122,7 @@ Tool kind mapping used in `tool_call`:
 
 ```text
 → {"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{}}}
-← {"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentInfo":{"name":"arsenal","title":"Arsenal","version":"0.8.0"},"agentCapabilities":{"loadSession":false,"promptCapabilities":{"image":false,"audio":false,"embeddedContext":false},"mcpCapabilities":{"http":false,"sse":false},"sessionCapabilities":{"close":{},"list":{}}},"authMethods":[]}}
+← {"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentInfo":{"name":"arsenal","title":"Arsenal","version":"0.8.1"},"agentCapabilities":{"loadSession":false,"promptCapabilities":{"image":false,"audio":false,"embeddedContext":false},"mcpCapabilities":{"http":false,"sse":false},"sessionCapabilities":{"close":{},"list":{}}},"authMethods":[]}}
 → {"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"/tmp/project","mcpServers":[]}}
 ← {"jsonrpc":"2.0","id":2,"result":{"sessionId":"arsenal-1"}}
 → {"jsonrpc":"2.0","id":3,"method":"session/prompt","params":{"sessionId":"arsenal-1","prompt":[{"type":"text","text":"list_assets {\"kind\":\"skill\"}"}]}}

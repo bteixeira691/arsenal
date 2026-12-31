@@ -116,7 +116,7 @@ MCP is stricter than the CLI:
 {
   "status": "ok",
   "healthy": true,
-  "version": "0.8.0",
+  "version": "0.8.1",
   "protocol": "2025-11-25",
   "config": "/path/to/config.toml",
   "sources_active": 2,

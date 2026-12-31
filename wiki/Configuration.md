@@ -1,6 +1,6 @@
 # Configuration
 
-Arsenal reads TOML configuration. This page documents every configuration field in Arsenal 0.8.0.
+Arsenal reads TOML configuration. This page documents every configuration field in Arsenal 0.8.1.
 
 ## Configuration file resolution
 

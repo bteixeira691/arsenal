@@ -84,23 +84,23 @@ The TUI PTY tests are gated to Unix (`#![cfg(unix)]`) because they use `script` 
 
 `.github/workflows/release-bun.yml` is tag-triggered (`v*`), validates the tag against `Cargo.toml` and `packaging/npm/package.json`, runs format/clippy/tests, builds platform binaries, writes `.sha256` checksums, publishes the GitHub release, and publishes the Bun/npm package when enabled.
 
-## Release process (0.8.0)
+## Release process (0.8.1)
 
 Files bumped for this release:
 
-- `Cargo.toml`: `version = "0.8.0"`
-- `packaging/npm/package.json`: `"version": "0.8.0"`
-- `packaging/README.md`: tag example `v0.8.0`
+- `Cargo.toml`: `version = "0.8.1"`
+- `packaging/npm/package.json`: `"version": "0.8.1"`
+- `packaging/README.md`: tag example `v0.8.1`
 - `Cargo.lock`: package version updated by Cargo
-- `CHANGELOG.md`: 0.8.0 notes
+- `CHANGELOG.md`: 0.8.1 notes
 
 Typical release steps:
 
 ```sh
 cargo test --locked
 cargo build --release --locked
-git tag v0.8.0
-git push origin v0.8.0
+git tag v0.8.1
+git push origin v0.8.1
 ```
 
 ## Adding a new feature

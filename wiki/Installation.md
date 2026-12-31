@@ -1,6 +1,6 @@
 # Installation
 
-This page covers installing, verifying, upgrading, and uninstalling Arsenal 0.8.0.
+This page covers installing, verifying, upgrading, and uninstalling Arsenal 0.8.1.
 
 ## Supported platforms
 
@@ -79,7 +79,7 @@ arsenal a2a --help
 Expected version for this release:
 
 ```text
-arsenal 0.8.0
+arsenal 0.8.1
 ```
 
 If another `arsenal` binary shadows the new one, run `which -a arsenal` and fix `PATH` order. The npm launcher path is typically `~/.bun/bin/arsenal`; a Cargo install is typically `~/.local/bin/arsenal`.

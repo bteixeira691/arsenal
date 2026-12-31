@@ -1,6 +1,6 @@
 # CLI Reference
 
-Arsenal 0.8.0 command-line reference. Run `arsenal --help` or `arsenal <command> --help` for the built-in summary.
+Arsenal 0.8.1 command-line reference. Run `arsenal --help` or `arsenal <command> --help` for the built-in summary.
 
 ## Global options
 
