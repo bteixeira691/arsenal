@@ -1090,4 +1090,5 @@ The repository has two CI workflows:
 
 ## License
 
-MIT. See [LICENSE](LICENSE).
+MIT. See [LICENSE](LICENSE). Arsenal's data practices are described in
+[PRIVACY.md](PRIVACY.md).
